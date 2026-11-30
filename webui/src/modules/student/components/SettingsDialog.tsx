@@ -1,3 +1,4 @@
+import { ToggleRow } from "@/shared/ui/ToggleRow";
 import { SHOW_STUDENT_SCHOOL_BRANDING } from "@/shared/branding";
 import { ArrowRight, BadgeInfo, BookOpenCheck, ChevronDown, ChevronRight, CircleHelp, Clock3, Coins, Database, Gauge, Github, Globe2, Info, MessageSquarePlus, MonitorCog, Moon, Settings2, Sun, Users, X } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -356,5 +357,5 @@ export function SettingsDialog({ open, settings, learningContext, roles = [], pe
 }
 
 function SettingGroup({ title, description, children }: { title: string; description?: string; children?: ReactNode }) { return <section className="settings-group"><div><h2>{title}</h2>{description && <p>{description}</p>}</div>{children}</section>; }
-function ToggleRow({ title, detail, checked, onChange }: { title: string; detail: string; checked: boolean; onChange: (checked: boolean) => void }) { return <label className="settings-toggle-row"><span><strong>{title}</strong><small>{detail}</small></span><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} /></label>; }
+
 function ThemeButton({ active, icon, label, onClick }: { active: boolean; icon: ReactNode; label: string; onClick: () => void }) { return <button type="button" className={active ? "active" : ""} onClick={onClick}>{icon}<span>{label}</span></button>; }

@@ -4,7 +4,8 @@ export type { FilesPanelPreviewRequest } from "./document-import";
 import { ArrowLeft, CalendarClock, Download, FileText, FileUp, FolderOpen, FolderPlus, Mail, MessageSquarePlus, Pencil, RefreshCw, RotateCcw, Send, Trash2, UserRound, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
-import { createPortal } from "react-dom";
+import * as Dialog from "@radix-ui/react-dialog";
+import { ToggleRow } from "@/shared/ui/ToggleRow";
 
 import {
   api,
@@ -75,18 +76,23 @@ function StorageManager({
   const [recipient, setRecipient] = useState<FileTransferRecipient | null>(null);
   const [sendBusy, setSendBusy] = useState(false);
   const [sendMessage, setSendMessage] = useState("");
+  const [sendFailure, setSendFailure] = useState("");
   const [sendIdempotencyKey, setSendIdempotencyKey] = useState("");
   const [currentUserRoles, setCurrentUserRoles] = useState<string[]>([]);
   const isTeacher = useMemo(
-    () => currentUserRoles.some((role) => ["teacher", "developer", "admin"].includes(role)),
+    () => currentUserRoles.some((role) => ["teacher", "developer"].includes(role)),
     [currentUserRoles]
   );
+  const isDeveloper = currentUserRoles.includes("developer");
   const [teacherSendMode, setTeacherSendMode] = useState<"single" | "group">("single");
   const [distributeTargetType, setDistributeTargetType] = useState<"all_students" | "all_guests" | "all_admins" | "all_users" | "role" | "classroom">("all_students");
   const [distributeRole, setDistributeRole] = useState("student");
   const [distributeClassroomId, setDistributeClassroomId] = useState("");
   const [directDelivery, setDirectDelivery] = useState(true);
+  const useDistribution = isTeacher && (teacherSendMode === "group" || directDelivery);
   const [distributionTargets, setDistributionTargets] = useState<DistributionTargetsResponse | null>(null);
+  const [targetsState, setTargetsState] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const targetsRequestRef = useRef(0);
   const [distributionDone, setDistributionDone] = useState(false);
   const [distributionHasFailures, setDistributionHasFailures] = useState(false);
   const [messagesOpen, setMessagesOpen] = useState(false);
@@ -120,7 +126,7 @@ function StorageManager({
     if (typeof api.getCurrentUser === "function") {
       void api.getCurrentUser().then((u) => {
         if (active && u?.roles) setCurrentUserRoles(u.roles);
-      }).catch(() => undefined);
+      }).catch(() => { if (active) setCurrentUserRoles([]); });
     }
     return () => { active = false; };
   }, []);
@@ -256,7 +262,11 @@ function StorageManager({
       .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "无法重命名项目"));
   };
 
+  useEffect(() => () => { targetsRequestRef.current += 1; }, []);
+
   const closeSend = () => {
+    targetsRequestRef.current += 1;
+    setSendFailure("");
     setSendFile(null);
     setRecipientIdentityId("");
     setRecipient(null);
@@ -267,23 +277,38 @@ function StorageManager({
     setDistributionHasFailures(false);
   };
 
+  const loadDistributionTargets = async () => {
+    const requestId = ++targetsRequestRef.current;
+    setTargetsState("loading");
+    setDistributionTargets(null);
+    setDistributeClassroomId("");
+    try {
+      const res = await api.getDistributionTargets();
+      if (requestId !== targetsRequestRef.current) return;
+      setDistributionTargets(res);
+      setDistributeClassroomId(res.classrooms[0]?.id ?? "");
+      setTargetsState("ready");
+    } catch {
+      if (requestId === targetsRequestRef.current) setTargetsState("error");
+    }
+  };
+
   const beginSend = (item: StorageFile) => {
+    setSendFailure("");
     setSendFile(item);
     setRecipient(null);
     setRecipientIdentityId("");
     setTeacherSendMode("single");
+    setDistributeTargetType(isDeveloper ? "all_students" : "classroom");
+    setDistributeClassroomId("");
+    setDistributionTargets(null);
     setSendIdempotencyKey(createUuid());
     setSendMessage("");
     setDistributionDone(false);
     setDistributionHasFailures(false);
-    if (isTeacher && typeof api.getDistributionTargets === "function") {
-      void api.getDistributionTargets().then((res) => {
-        setDistributionTargets(res);
-        if (res?.classrooms && res.classrooms.length > 0 && !distributeClassroomId) {
-          setDistributeClassroomId(res.classrooms[0].id);
-        }
-      }).catch(() => undefined);
-    }
+    setDirectDelivery(false);
+    setTargetsState("idle");
+    if (isTeacher) void loadDistributionTargets();
   };
 
   const distributeAsTeacher = async () => {
@@ -322,6 +347,7 @@ function StorageManager({
       const failureDetails = reasons.length ? `原因：${reasons.slice(0, 3).join("；")}。` : "";
       if (res.success_count === 0) {
         setSendMessage(`发送失败，${res.failed_count} 人未收到。${failureDetails}`);
+        setSendFailure(`发送失败，${res.failed_count} 人未收到。${failureDetails}`);
         return;
       }
       const delivery = res.direct_delivery ? "已送达" : "已发出接收请求";
@@ -331,7 +357,9 @@ function StorageManager({
         : `已向 ${res.target_label} 发送，${res.success_count} 人${delivery}。`);
       window.dispatchEvent(new Event("file-transfers:changed"));
     } catch (reason: unknown) {
-      setSendMessage(reason instanceof Error ? reason.message : "文件发送失败");
+      const message = reason instanceof Error ? reason.message : "文件发送失败，请稍后重试";
+      setSendMessage(message);
+      setSendFailure(message);
     } finally {
       setSendBusy(false);
     }
@@ -348,11 +376,14 @@ function StorageManager({
       const preflight = await api.preflightFileTransfer({ source_file_id: sendFile.id, recipient_identity_id: found.identity_id, workspace_id: workspaceId });
       if (!preflight.can_receive) {
         setSendMessage(preflight.reason || "对方当前无法接收此文件");
+        setSendFailure(preflight.reason || "对方当前无法接收此文件，请联系接收方检查空间");
         return;
       }
       setRecipient(found);
     } catch (reason: unknown) {
-      setSendMessage(reason instanceof Error ? reason.message : "未找到该身份 ID 对应的用户");
+      const message = reason instanceof Error ? reason.message : "未找到该身份 ID 对应的用户";
+      setSendMessage(message);
+      setSendFailure(message);
     } finally {
       setSendBusy(false);
     }
@@ -365,7 +396,9 @@ function StorageManager({
       await api.createFileTransfer({ source_file_id: sendFile.id, recipient_identity_id: recipient.identity_id, workspace_id: workspaceId, idempotency_key: sendIdempotencyKey || createUuid() });
       closeSend();
     } catch (reason: unknown) {
-      setSendMessage(reason instanceof Error ? reason.message : "文件发送失败");
+      const message = reason instanceof Error ? reason.message : "文件发送失败，请稍后重试";
+      setSendMessage(message);
+      setSendFailure(message);
       setSendBusy(false);
     }
   };
@@ -467,314 +500,69 @@ function StorageManager({
           </article>;
         })}</div>}
     </section>}
-    {sendFile && createPortal(
+    {sendFile && <Dialog.Root open onOpenChange={(open) => { if (!open && !sendBusy) closeSend(); }}><Dialog.Portal><Dialog.Overlay asChild>
       <div className="file-transfer-overlay" role="presentation">
-        <section
+        <Dialog.Content asChild onEscapeKeyDown={(event) => { if (sendFailure) { event.preventDefault(); setSendFailure(""); } }}><section
           className="file-transfer-dialog"
           role="dialog"
           aria-modal="true"
           aria-labelledby="file-transfer-title"
-          style={isTeacher ? { maxWidth: 540, width: "95%" } : undefined}
         >
           <button type="button" className="file-transfer-close" aria-label="关闭发送窗口" onClick={closeSend}>
             <X size={16} />
           </button>
-          <h3 id="file-transfer-title">{isTeacher ? "发送文件" : "发送文件"}</h3>
-          <p>发送 <strong>{sendFile.name}</strong> ({formatBytes(sendFile.size_bytes)})</p>
+          <Dialog.Title asChild><h3 id="file-transfer-title">发送文件</h3></Dialog.Title>
+          <Dialog.Description asChild><div className="file-send-summary"><span className="file-send-icon"><FileText size={20} /></span><span><strong>{sendFile.name}</strong><small>{formatBytes(sendFile.size_bytes)} · 发送副本，保留原文件</small></span></div></Dialog.Description>
 
-          {isTeacher ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 14, margin: "14px 0" }}>
-              {/* 单发 vs 群发 模式切换 */}
-              <div style={{ display: "flex", gap: 8, padding: 3, background: "rgba(0, 0, 0, 0.05)", borderRadius: 10 }}>
-                <button
-                  type="button"
-                  onClick={() => { setTeacherSendMode("single"); setSendMessage(""); }}
-                  style={{
-                    flex: 1,
-                    padding: "8px 12px",
-                    borderRadius: 7,
-                    border: "none",
-                    fontWeight: 600,
-                    fontSize: 13,
-                    cursor: "pointer",
-                    background: teacherSendMode === "single" ? "var(--bg, #fff)" : "transparent",
-                    color: teacherSendMode === "single" ? "var(--fg, #111)" : "var(--muted, #666)",
-                    boxShadow: teacherSendMode === "single" ? "0 1px 3px rgba(0,0,0,0.1)" : "none",
-                  }}
-                >
-                  单发（指定用户）
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setTeacherSendMode("group"); setSendMessage(""); }}
-                  style={{
-                    flex: 1,
-                    padding: "8px 12px",
-                    borderRadius: 7,
-                    border: "none",
-                    fontWeight: 600,
-                    fontSize: 13,
-                    cursor: "pointer",
-                    background: teacherSendMode === "group" ? "var(--bg, #fff)" : "transparent",
-                    color: teacherSendMode === "group" ? "var(--fg, #111)" : "var(--muted, #666)",
-                    boxShadow: teacherSendMode === "group" ? "0 1px 3px rgba(0,0,0,0.1)" : "none",
-                  }}
-                >
-                  群发（选择对象 / 用户类型）
-                </button>
-              </div>
-
-              {teacherSendMode === "single" ? (
-                <div>
-                  <label htmlFor="file-transfer-recipient-id" style={{ display: "block", fontSize: 12, fontWeight: 650, marginBottom: 4 }}>
-                    接收人身份 ID 或用户名
-                  </label>
-                  <div className="file-transfer-search">
-                    <input
-                      id="file-transfer-recipient-id"
-                      autoFocus
-                      placeholder="输入学号/身份 ID 或用户名"
-                      value={recipientIdentityId}
-                      onChange={(event) => {
-                        setRecipientIdentityId(event.target.value);
-                        setRecipient(null);
-                        setSendMessage("");
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") void lookupRecipient();
-                      }}
-                    />
-                    <button type="button" onClick={() => void lookupRecipient()} disabled={sendBusy || !recipientIdentityId.trim()}>
-                      查询接收人
-                    </button>
-                  </div>
-                  {recipient && (
-                    <div className="file-transfer-recipient" style={{ marginTop: 6 }}>
-                      <span>接收人</span>
-                      <strong>{recipient.display_name}</strong>
-                      <small>{recipient.identity_id}</small>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div>
-                  <label style={{ display: "block", fontSize: 12, fontWeight: 650, marginBottom: 6 }}>
-                    选择对象与用户类型
-                  </label>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 8 }}>
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        padding: "8px 10px",
-                        borderRadius: 6,
-                        border: "1px solid var(--border-color, #ddd)",
-                        background: distributeTargetType === "all_students" ? "rgba(59, 130, 246, 0.08)" : "transparent",
-                        cursor: "pointer",
-                        fontSize: 13,
-                      }}
-                    >
-                      <input
-                        type="radio"
-                        name="distTarget"
-                        checked={distributeTargetType === "all_students"}
-                        onChange={() => setDistributeTargetType("all_students")}
-                      />
-                      <span>全体学生 ({distributionTargets?.summary.student_count ?? 0}人)</span>
-                    </label>
-
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        padding: "8px 10px",
-                        borderRadius: 6,
-                        border: "1px solid var(--border-color, #ddd)",
-                        background: distributeTargetType === "classroom" ? "rgba(59, 130, 246, 0.08)" : "transparent",
-                        cursor: "pointer",
-                        fontSize: 13,
-                      }}
-                    >
-                      <input
-                        type="radio"
-                        name="distTarget"
-                        checked={distributeTargetType === "classroom"}
-                        onChange={() => setDistributeTargetType("classroom")}
-                      />
-                      <span>指定班级</span>
-                    </label>
-
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        padding: "8px 10px",
-                        borderRadius: 6,
-                        border: "1px solid var(--border-color, #ddd)",
-                        background: distributeTargetType === "role" ? "rgba(59, 130, 246, 0.08)" : "transparent",
-                        cursor: "pointer",
-                        fontSize: 13,
-                      }}
-                    >
-                      <input
-                        type="radio"
-                        name="distTarget"
-                        checked={distributeTargetType === "role"}
-                        onChange={() => setDistributeTargetType("role")}
-                      />
-                      <span>某一角色类别</span>
-                    </label>
-
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        padding: "8px 10px",
-                        borderRadius: 6,
-                        border: "1px solid var(--border-color, #ddd)",
-                        background: distributeTargetType === "all_guests" ? "rgba(59, 130, 246, 0.08)" : "transparent",
-                        cursor: "pointer",
-                        fontSize: 13,
-                      }}
-                    >
-                      <input
-                        type="radio"
-                        name="distTarget"
-                        checked={distributeTargetType === "all_guests"}
-                        onChange={() => setDistributeTargetType("all_guests")}
-                      />
-                      <span>全体游客 ({distributionTargets?.summary.guest_count ?? 0}人)</span>
-                    </label>
-
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        padding: "8px 10px",
-                        borderRadius: 6,
-                        border: "1px solid var(--border-color, #ddd)",
-                        background: distributeTargetType === "all_admins" ? "rgba(59, 130, 246, 0.08)" : "transparent",
-                        cursor: "pointer",
-                        fontSize: 13,
-                      }}
-                    >
-                      <input
-                        type="radio"
-                        name="distTarget"
-                        checked={distributeTargetType === "all_admins"}
-                        onChange={() => setDistributeTargetType("all_admins")}
-                      />
-                      <span>全体管理员 ({distributionTargets?.summary.admin_count ?? 0}人)</span>
-                    </label>
-
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        padding: "8px 10px",
-                        borderRadius: 6,
-                        border: "1px solid var(--border-color, #ddd)",
-                        background: distributeTargetType === "all_users" ? "rgba(59, 130, 246, 0.08)" : "transparent",
-                        cursor: "pointer",
-                        fontSize: 13,
-                      }}
-                    >
-                      <input
-                        type="radio"
-                        name="distTarget"
-                        checked={distributeTargetType === "all_users"}
-                        onChange={() => setDistributeTargetType("all_users")}
-                      />
-                      <span>全体用户 ({distributionTargets?.summary.total_user_count ?? 0}人)</span>
-                    </label>
-                  </div>
-
-                  {distributeTargetType === "classroom" && (
-                    <div style={{ marginTop: 8 }}>
-                      <label style={{ display: "block", fontSize: 12, marginBottom: 4 }}>选择班级：</label>
-                      <select
-                        value={distributeClassroomId}
-                        onChange={(e) => setDistributeClassroomId(e.target.value)}
-                        style={{ width: "100%", padding: "6px 8px", borderRadius: 4, border: "1px solid #ccc" }}
-                      >
-                        {distributionTargets?.classrooms.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.name} ({c.student_count}人)
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-
-                  {distributeTargetType === "role" && (
-                    <div style={{ marginTop: 8 }}>
-                      <label style={{ display: "block", fontSize: 12, marginBottom: 4 }}>选择角色类别：</label>
-                      <select
-                        value={distributeRole}
-                        onChange={(e) => setDistributeRole(e.target.value)}
-                        style={{ width: "100%", padding: "6px 8px", borderRadius: 4, border: "1px solid #ccc" }}
-                      >
-                        {distributionTargets?.roles.map((r) => (
-                          <option key={r.code} value={r.code}>
-                            {r.name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* 发送模式选择 */}
-              <div style={{ marginTop: 4 }}>
-                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={directDelivery}
-                    onChange={(e) => setDirectDelivery(e.target.checked)}
-                  />
-                  <span>
-                    <strong>直接存入接收方文件列表</strong> (无需对方确认，即刻可用)
-                  </span>
-                </label>
-              </div>
-            </div>
-          ) : (
-            <>
-              <label htmlFor="file-transfer-recipient-id">接收人身份 ID</label>
+          <div className="file-send-body">
+            {isTeacher && <div className="file-send-tabs" aria-label="发送范围">
+              <button type="button" aria-label="单发（指定用户）" aria-pressed={teacherSendMode === "single"} onClick={() => { setTeacherSendMode("single"); setSendMessage(""); }}><UserRound size={15} />单发</button>
+              <button type="button" aria-label="群发（选择对象 / 用户类型）" aria-pressed={teacherSendMode === "group"} onClick={() => { setTeacherSendMode("group"); setSendMessage(""); }}><Send size={15} />群发</button>
+            </div>}
+            {!isTeacher || teacherSendMode === "single" ? <div className="file-send-field">
+              <label htmlFor="file-transfer-recipient-id">{isTeacher ? "接收人身份 ID 或用户名" : "接收人身份 ID"}</label>
               <div className="file-transfer-search">
-                <input
-                  id="file-transfer-recipient-id"
-                  autoFocus
-                  value={recipientIdentityId}
-                  onChange={(event) => {
-                    setRecipientIdentityId(event.target.value);
-                    setRecipient(null);
-                    setSendMessage("");
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") void lookupRecipient();
-                  }}
-                />
-                <button type="button" onClick={() => void lookupRecipient()} disabled={sendBusy || !recipientIdentityId.trim()}>
-                  查询接收人
-                </button>
+                <input id="file-transfer-recipient-id" autoFocus placeholder="输入学号、身份 ID 或用户名" value={recipientIdentityId} onChange={(event) => { setRecipientIdentityId(event.target.value); setRecipient(null); setSendMessage(""); }} onKeyDown={(event) => { if (event.key === "Enter") void lookupRecipient(); }} />
+                <button type="button" onClick={() => void lookupRecipient()} disabled={sendBusy || !recipientIdentityId.trim()}>查询接收人</button>
               </div>
-              {recipient && (
-                <div className="file-transfer-recipient">
-                  <span>接收人</span>
-                  <strong>{recipient.display_name}</strong>
-                  <small>{recipient.identity_id}</small>
-                </div>
-              )}
-            </>
-          )}
+              {recipient && <div className="file-transfer-recipient"><span>接收人</span><strong>{recipient.display_name}</strong><small>{recipient.identity_id}</small></div>}
+            </div> : <div className="file-send-field">
+              <label>{isDeveloper ? "选择群发对象" : "选择任教班级"}</label>
+              <div className={isDeveloper ? "file-send-targets" : "file-send-class-only"}>
+                {(isDeveloper ? [
+                  { value: "all_students", label: `全体学生 (${distributionTargets?.summary.student_count ?? 0}人)` },
+                  { value: "classroom", label: "指定班级" },
+                  { value: "role", label: "某一角色类别" },
+                  { value: "all_guests", label: `全体游客 (${distributionTargets?.summary.guest_count ?? 0}人)` },
+                  { value: "all_admins", label: `全体管理员 (${distributionTargets?.summary.admin_count ?? 0}人)` },
+                  { value: "all_users", label: `全体用户 (${distributionTargets?.summary.total_user_count ?? 0}人)` },
+                ] : [{ value: "classroom", label: "指定班级" }]).map((target) => <label key={target.value} className="file-send-target" data-selected={distributeTargetType === target.value}>
+                  <input type="radio" name="distTarget" checked={distributeTargetType === target.value} onChange={() => setDistributeTargetType(target.value as typeof distributeTargetType)} /><span>{target.label}</span>
+                </label>)}
+              </div>
+              {targetsState === "loading" && <p role="status">正在加载可分发班级…</p>}
+              {targetsState === "error" && <div className="file-send-load-error" role="alert">无法加载可分发班级，请重试<button type="button" onClick={() => void loadDistributionTargets()}>重试加载班级</button></div>}
+              {distributeTargetType === "classroom" && <>
+                {targetsState === "ready" && !distributionTargets?.classrooms.length && <p role="status">暂无可分发的任教班级，请先建立有效的班级教师关系。</p>}
+                <select aria-label="选择班级" value={distributeClassroomId} disabled={targetsState !== "ready" || !distributionTargets?.classrooms.length} onChange={(event) => setDistributeClassroomId(event.target.value)}>
+                  {!distributionTargets?.classrooms.length && <option value="">请选择班级</option>}
+                  {distributionTargets?.classrooms.map((c) => <option key={c.id} value={c.id}>{c.name} ({c.student_count}人)</option>)}
+                </select>
+              </>}
+              {distributeTargetType === "role" && <select aria-label="选择角色类别" value={distributeRole} onChange={(event) => setDistributeRole(event.target.value)}>{distributionTargets?.roles.map((r) => <option key={r.code} value={r.code}>{r.name}</option>)}</select>}
+              {!isDeveloper && <small className="file-send-help">仅发送给所选班级中的学生。</small>}
+            </div>}
+            {isTeacher ? <div className="file-send-delivery"><ToggleRow title="直接存入接收方文件列表" detail={directDelivery ? (!isDeveloper ? "无需确认，仅限任教班级的学生。" : "无需对方确认，发送后即可使用。") : "默认由接收人确认后保存到文件空间。"} checked={directDelivery} onChange={setDirectDelivery} /></div> : <p className="file-send-help">接收人确认后，文件将保存到对方的文件空间。</p>}
+          </div>
+
+          {sendFailure && <div style={{ position: "fixed", inset: 0, zIndex: 1100, background: "rgba(0,0,0,0.35)", display: "grid", placeItems: "center" }}>
+            <section role="alertdialog" aria-modal="true" aria-labelledby="file-send-failure-title" aria-describedby="file-send-failure-detail" onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); setSendFailure(""); } }} style={{ background: "var(--bg, #fff)", color: "var(--fg, #111)", padding: 24, borderRadius: 12, width: "min(400px, 90vw)", boxShadow: "0 12px 40px rgba(0,0,0,0.2)" }}>
+              <h3 id="file-send-failure-title">文件未发送</h3>
+              <p id="file-send-failure-detail">{sendFailure}</p>
+              <p>请按提示调整后重试，接收人和发送设置已保留。</p>
+              <button type="button" autoFocus onClick={() => setSendFailure("")}>知道了</button>
+            </section>
+          </div>}
 
           {sendMessage && (
             <div
@@ -801,18 +589,16 @@ function StorageManager({
                 sendBusy ||
                 distributionDone ||
                 (isTeacher
-                  ? teacherSendMode === "single" && !recipientIdentityId.trim()
+                  ? (teacherSendMode === "single" ? (useDistribution ? !recipientIdentityId.trim() : !recipient) : targetsState !== "ready" || (distributeTargetType === "classroom" && !distributeClassroomId))
                   : !recipient)
               }
-              onClick={() => void (isTeacher ? distributeAsTeacher() : sendToRecipient())}
+              onClick={() => void (useDistribution ? distributeAsTeacher() : sendToRecipient())}
             >
               {sendBusy ? "正在发送…" : isTeacher ? (teacherSendMode === "single" ? "确认发送" : "确认群发") : "确认发送"}
             </button>
           </footer>
-        </section>
-      </div>,
-      document.body
-    )}
+        </section></Dialog.Content>
+      </div></Dialog.Overlay></Dialog.Portal></Dialog.Root>}
   </div>;
 }
 

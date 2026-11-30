@@ -206,7 +206,7 @@ async def test_concurrent_duplicate_idempotency_key_returns_the_committed_reques
     source_path.write_text("snapshot", encoding="utf-8")
     existing = SimpleNamespace(id="winner")
     db = SimpleNamespace(
-        scalar=AsyncMock(side_effect=[None, 0, existing]),
+        scalar=AsyncMock(side_effect=[None, "sender", None, existing]),
         add=Mock(),
         flush=AsyncMock(side_effect=IntegrityError("insert", {}, Exception("duplicate"))),
         refresh=AsyncMock(),
@@ -216,6 +216,7 @@ async def test_concurrent_duplicate_idempotency_key_returns_the_committed_reques
     savepoint.__aexit__.return_value = False
     db.begin_nested = Mock(return_value=savepoint)
     service = _service(db)
+    service._enforce_send_limits = AsyncMock()
     service._source = AsyncMock(return_value=SimpleNamespace(id="source", size_bytes=8, storage_key="source", display_name="source.txt", mime_type="text/plain"))  # type: ignore[method-assign]
     service._recipient = AsyncMock(return_value=SimpleNamespace(id="recipient-1"))  # type: ignore[method-assign]
     service._recipient_workspace = AsyncMock(return_value="workspace-1")  # type: ignore[method-assign]
@@ -237,7 +238,7 @@ async def test_concurrent_duplicate_idempotency_key_returns_the_committed_reques
             shutil.rmtree(root)
 
     assert result == {"id": "winner", "status": "pending"}
-    retry_lookup = db.scalar.await_args_list[2].args[0]
+    retry_lookup = db.scalar.await_args_list[3].args[0]
     retry_sql = str(retry_lookup.compile(dialect=mysql.dialect())).upper()
     assert "FOR UPDATE" in retry_sql
 

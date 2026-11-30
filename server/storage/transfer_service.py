@@ -24,7 +24,7 @@ from server.infrastructure.mysql.models import (
 )
 from server.user.identity import normalize_public_identity_id
 
-from .policy import StorageBucket, fits_item_quota, fits_quota
+from .policy import StorageBucket, fits_item_quota, fits_quota, policy_for_roles
 from .quota import AsyncStorageQuota, QuotaReservation, StorageQuotaExceeded
 from .service import StorageError, StorageScope, StorageValidationError, storage_path_for, storage_root, utc_isoformat
 from .transfer_domain import InvalidTransferTransition, next_available_file_name, transition_transfer
@@ -32,7 +32,11 @@ from .transfer_domain import InvalidTransferTransition, next_available_file_name
 
 TRANSFER_TTL_DAYS = 7
 TRANSFER_MESSAGE_RETENTION_DAYS = 7
-MAX_PENDING_FROM_ONE_SENDER = 50
+MAX_TRANSFER_FILE_BYTES = 20 * 1024 * 1024
+MAX_TRANSFERS_PER_MINUTE = 10
+MAX_TRANSFERS_PER_DAY = 100
+MAX_PENDING_PER_SENDER = 50
+MAX_PENDING_FROM_ONE_SENDER = 10
 TERMINAL_TRANSFER_STATUSES = ("accepted", "rejected", "cancelled", "expired", "failed")
 
 
@@ -41,6 +45,10 @@ class TransferNotFound(StorageError):
 
 
 class TransferConflict(StorageError):
+    pass
+
+
+class TransferRateLimited(StorageValidationError):
     pass
 
 
@@ -129,18 +137,45 @@ class FileTransferService:
         )
         return AsyncStorageQuota(self.db, owner_user_id=user_id, roles=roles)
 
+    def _source_size(self, source: UserFileModel) -> int:
+        scope = StorageScope(self.principal.user_id, self.workspace_id, policy_for_roles(self.principal.roles))
+        path = storage_path_for(scope, source.storage_key)
+        if not path.is_file():
+            raise TransferNotFound("待发送文件不存在")
+        size = path.stat().st_size
+        if size > MAX_TRANSFER_FILE_BYTES:
+            raise StorageValidationError("普通单发文件不能超过 20 MiB，请压缩文件或拆分后发送")
+        return size
+
+    async def _enforce_send_limits(self, recipient_id: str) -> None:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        sender = FileTransferModel.sender_user_id == self.principal.user_id
+        # Locking reads see commits preceding the sender lock even under MySQL
+        # REPEATABLE READ. Completed/cancelled requests still consume rate limits.
+        rules = [
+            ([sender, FileTransferModel.created_at >= now - timedelta(minutes=1)], MAX_TRANSFERS_PER_MINUTE, "发送过于频繁，每分钟最多 10 次，请稍后重试"),
+            ([sender, FileTransferModel.created_at >= now - timedelta(days=1)], MAX_TRANSFERS_PER_DAY, "24 小时内最多发送 100 次，请等待额度恢复后重试"),
+            ([sender, FileTransferModel.status == "pending"], MAX_PENDING_PER_SENDER, "待处理发送请求已达 50 条，请等待处理"),
+            ([sender, FileTransferModel.recipient_user_id == recipient_id, FileTransferModel.status == "pending"], MAX_PENDING_FROM_ONE_SENDER, "给该用户的待处理请求已达 10 条，请等待处理"),
+        ]
+        for conditions, limit, message in rules:
+            count = int(await self.db.scalar(select(func.count()).select_from(FileTransferModel).where(*conditions).with_for_update()) or 0)
+            if count >= limit:
+                raise TransferRateLimited(message)
+
     async def preflight(self, source_file_id: str, recipient_identity_id: str) -> dict:
         source = await self._source(source_file_id)
         recipient = await self._recipient(recipient_identity_id)
+        size_bytes = self._source_size(source)
         quota = await self._recipient_quota(recipient.id)
         await quota.reconcile()
         account = await self.db.scalar(select(StorageAccountModel).where(StorageAccountModel.owner_user_id == recipient.id))
         if account is None:
             return {"can_receive": False, "reason": "对方当前无法接收文件"}
         active_items = int(await self.db.scalar(select(func.count()).select_from(UserFileModel).where(UserFileModel.owner_user_id == recipient.id, UserFileModel.kind == "file", UserFileModel.status == "active")) or 0)
-        if source.size_bytes > quota.policy.max_file_bytes:
+        if size_bytes > quota.policy.max_file_bytes:
             return {"can_receive": False, "reason": "文件超过对方的单文件大小限制"}
-        if not fits_quota(account.files_used_bytes, account.files_reserved_bytes, source.size_bytes, quota.policy.files_quota_bytes):
+        if not fits_quota(account.files_used_bytes, account.files_reserved_bytes, size_bytes, quota.policy.files_quota_bytes):
             return {"can_receive": False, "reason": "对方存储空间不足"}
         if not fits_item_quota(active_items=active_items, reserved_items=account.files_reserved_items, incoming_items=1, max_items=quota.policy.max_items):
             return {"can_receive": False, "reason": "对方文件数量已达到上限"}
@@ -153,13 +188,24 @@ class FileTransferService:
             return await self.serialize(existing)
         source = await self._source(source_file_id)
         recipient = await self._recipient(recipient_identity_id)
-        pending = int(await self.db.scalar(select(func.count()).select_from(FileTransferModel).where(FileTransferModel.sender_user_id == self.principal.user_id, FileTransferModel.recipient_user_id == recipient.id, FileTransferModel.status == "pending")) or 0)
-        if pending >= MAX_PENDING_FROM_ONE_SENDER:
-            raise TransferConflict("给该用户的待处理发送请求过多，请等待对方处理")
+        # Lock both FK parents in a deterministic order. Locking only the sender
+        # deadlocks reciprocal A->B / B->A inserts during FK checks.
+        locked_user = await self.db.scalar(select(UserModel.id).where(
+            UserModel.id.in_(sorted({self.principal.user_id, recipient.id}))
+        ).order_by(UserModel.id).with_for_update())
+        if locked_user is None:
+            raise StorageValidationError("发送账号不可用")
+        # Recheck after acquiring locks: another worker may have committed the
+        # same idempotency key while this request waited.
+        existing = await self.db.scalar(select(FileTransferModel).where(FileTransferModel.sender_user_id == self.principal.user_id, FileTransferModel.idempotency_key == key).with_for_update())
+        if existing is not None:
+            return await self.serialize(existing)
+        await self._enforce_send_limits(recipient.id)
+        size_bytes = self._source_size(source)
         recipient_workspace_id = await self._recipient_workspace(recipient.id)
         quota = await self._recipient_quota(recipient.id)
         transfer_id = str(uuid.uuid4())
-        reservation = await quota.reserve(StorageBucket.FILES, int(source.size_bytes), resource_type="file_transfer", resource_key=transfer_id, amount_items=1)
+        reservation = await quota.reserve(StorageBucket.FILES, size_bytes, resource_type="file_transfer", resource_key=transfer_id, amount_items=1)
         if reservation is None:
             raise StorageError("无法建立接收空间预留")
         source_scope = StorageScope(self.principal.user_id, self.workspace_id, quota.policy)
@@ -168,8 +214,18 @@ class FileTransferService:
         staging_path = storage_root() / staging_key
         staging_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            shutil.copy2(source_path, staging_path)
-            digest = hashlib.sha256(staging_path.read_bytes()).hexdigest()
+            digest_state = hashlib.sha256()
+            copied = 0
+            with source_path.open("rb") as incoming, staging_path.open("wb") as outgoing:
+                while block := incoming.read(min(1024 * 1024, size_bytes - copied + 1)):
+                    copied += len(block)
+                    if copied > size_bytes:
+                        raise StorageValidationError("文件在发送期间发生变化，请重试")
+                    outgoing.write(block)
+                    digest_state.update(block)
+            if copied != size_bytes:
+                raise StorageValidationError("文件在发送期间发生变化，请重试")
+            digest = digest_state.hexdigest()
             transfer = FileTransferModel(
                 id=transfer_id,
                 sender_user_id=self.principal.user_id,
@@ -179,7 +235,7 @@ class FileTransferService:
                 source_file_id=source.id,
                 original_name=source.display_name,
                 mime_type=source.mime_type,
-                size_bytes=source.size_bytes,
+                size_bytes=size_bytes,
                 sha256=digest,
                 staging_key=staging_key,
                 quota_reservation_id=reservation.id,

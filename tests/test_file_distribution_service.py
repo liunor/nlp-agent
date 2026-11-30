@@ -39,13 +39,13 @@ def _student_principal(user_id: str = "student-1", workspace_id: str = "workspac
 def test_student_cannot_initialize_distribution_service() -> None:
     principal = _student_principal()
     db = AsyncMock()
-    with pytest.raises(DistributionPermissionError, match="只有教师或管理员用户才能使用文件分发功能"):
+    with pytest.raises(DistributionPermissionError, match="只有教师或开发者才能使用文件分发功能"):
         FileDistributionService(db, principal)
 
 
 @pytest.mark.asyncio
 async def test_get_distribution_targets() -> None:
-    principal = _teacher_principal()
+    principal = _teacher_principal().model_copy(update={"roles": frozenset({"developer"})})
     mock_classroom = SimpleNamespace(
         id="class-1",
         name="NLP基础1班",
@@ -88,7 +88,7 @@ async def test_get_distribution_targets() -> None:
 
 @pytest.mark.asyncio
 async def test_resolve_recipients_all_students() -> None:
-    principal = _teacher_principal()
+    principal = _teacher_principal().model_copy(update={"roles": frozenset({"developer"})})
     mock_student = SimpleNamespace(
         id="student-1",
         username="alice",
@@ -107,7 +107,7 @@ async def test_resolve_recipients_all_students() -> None:
 
 @pytest.mark.asyncio
 async def test_resolve_recipients_all_guests_and_admins() -> None:
-    principal = _teacher_principal()
+    principal = _teacher_principal().model_copy(update={"roles": frozenset({"developer"})})
     mock_guest = SimpleNamespace(id="guest-1", username="guest_user")
     mock_admin = SimpleNamespace(id="admin-1", username="admin_user")
     db = AsyncMock()
@@ -130,7 +130,7 @@ async def test_resolve_recipients_all_guests_and_admins() -> None:
 
 @pytest.mark.asyncio
 async def test_resolve_recipients_classroom() -> None:
-    principal = _teacher_principal()
+    principal = _teacher_principal().model_copy(update={"roles": frozenset({"developer"})})
     mock_student = SimpleNamespace(
         id="student-2",
         username="bob",
@@ -154,7 +154,7 @@ async def test_resolve_recipients_classroom() -> None:
 async def test_distribute_file_respects_transfer_key_column(tmp_path: Path, direct_delivery: bool) -> None:
     from server.infrastructure.mysql.models import FileTransferModel
 
-    principal = _teacher_principal()
+    principal = _teacher_principal().model_copy(update={"roles": frozenset({"developer"})})
     db = AsyncMock(spec=AsyncSession)
     key_limit = FileTransferModel.__table__.c.idempotency_key.type.length
 
@@ -231,7 +231,7 @@ async def test_distribute_file_respects_transfer_key_column(tmp_path: Path, dire
 
 @pytest.mark.asyncio
 async def test_distribute_file_defensive_record_persistence(tmp_path: Path) -> None:
-    principal = _teacher_principal()
+    principal = _teacher_principal().model_copy(update={"roles": frozenset({"developer"})})
     db = AsyncMock(spec=AsyncSession)
 
     source_file_row = SimpleNamespace(

@@ -274,6 +274,7 @@ export interface DistributionTargetClassroom {
 }
 
 export interface DistributionTargetsResponse {
+  scope: "global" | "own_classrooms";
   summary: {
     student_count: number;
     guest_count?: number;
