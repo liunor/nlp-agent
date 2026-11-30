@@ -90,12 +90,31 @@ class FileDistributionService:
         self.principal = principal
         available = sorted(value for value in principal.workspace_ids if value != "*")
         self.workspace_id = workspace_id or (available[0] if available else "default")
-        self._ensure_teacher_role()
+        self._ensure_distribution_role()
 
-    def _ensure_teacher_role(self) -> None:
-        teacher_roles = {"teacher", "developer", "admin"}
+    def _ensure_distribution_role(self) -> None:
+        teacher_roles = {"teacher", "developer"}
         if not any(role in teacher_roles for role in self.principal.roles):
-            raise DistributionPermissionError("只有教师或管理员用户才能使用文件分发功能")
+            raise DistributionPermissionError("只有教师或开发者才能使用文件分发功能")
+
+    @property
+    def is_global_distributor(self) -> bool:
+        # RBAC administrative grants never expand the distribution population.
+        return "developer" in self.principal.roles
+
+    def _classrooms_query(self):
+        query = select(ClassroomModel).where(ClassroomModel.status == "active")
+        if not self.is_global_distributor:
+            query = query.where(ClassroomModel.id.in_(
+                select(ClassroomMemberModel.classroom_id).where(
+                    ClassroomMemberModel.user_id == self.principal.user_id,
+                    ClassroomMemberModel.member_role == "teacher",
+                    ClassroomMemberModel.status == "active",
+                )
+            ))
+            if "*" not in self.principal.workspace_ids:
+                query = query.where(ClassroomModel.workspace_id.in_(self.principal.workspace_ids))
+        return query
 
     async def _source(self, file_id: str) -> UserFileModel:
         item = await self.db.scalar(
@@ -172,7 +191,7 @@ class FileDistributionService:
         classrooms = list(
             (
                 await self.db.scalars(
-                    select(ClassroomModel).where(ClassroomModel.status == "active")
+                    self._classrooms_query()
                 )
             ).all()
         )
@@ -182,8 +201,12 @@ class FileDistributionService:
                 await self.db.scalar(
                     select(func.count())
                     .select_from(ClassroomMemberModel)
+                    .join(UserModel, UserModel.id == ClassroomMemberModel.user_id)
                     .where(
+                        UserModel.status == "active",
+                        UserModel.deleted_at.is_(None),
                         ClassroomMemberModel.classroom_id == c.id,
+                        ClassroomMemberModel.member_role == "student",
                         ClassroomMemberModel.status == "active",
                         ClassroomMemberModel.user_id != self.principal.user_id,
                     )
@@ -198,6 +221,14 @@ class FileDistributionService:
                     "student_count": member_count,
                 }
             )
+
+        if not self.is_global_distributor:
+            return {
+                "scope": "own_classrooms",
+                "summary": {"student_count": 0, "guest_count": 0, "admin_count": 0, "total_user_count": 0},
+                "roles": [],
+                "classrooms": classroom_items,
+            }
 
         # 2. Roles
         roles = [
@@ -267,6 +298,7 @@ class FileDistributionService:
         )
 
         return {
+            "scope": "global",
             "summary": {
                 "student_count": student_count,
                 "guest_count": guest_count,
@@ -282,6 +314,8 @@ class FileDistributionService:
     ) -> tuple[list[UserModel], str]:
         """Resolve recipients and return (user_list, target_label)."""
         target_type_clean = (target_type or "").strip().lower()
+        if not self.is_global_distributor and target_type_clean not in {"classroom", "user"}:
+            raise DistributionPermissionError("教师只能向自己任教的班级学生分发文件")
 
         if target_type_clean in {"all_students", "students"}:
             users = list(
@@ -414,9 +448,11 @@ class FileDistributionService:
             if not classroom_id:
                 raise DistributionTargetError("未指定班级")
             classroom = await self.db.scalar(
-                select(ClassroomModel).where(ClassroomModel.id == classroom_id)
+                self._classrooms_query().where(ClassroomModel.id == classroom_id)
             )
-            classroom_name = classroom.name if classroom else classroom_id
+            if classroom is None:
+                raise DistributionPermissionError("班级不存在、已停用或不属于当前教师")
+            classroom_name = classroom.name
             users = list(
                 (
                     await self.db.scalars(
@@ -424,6 +460,7 @@ class FileDistributionService:
                         .join(ClassroomMemberModel, ClassroomMemberModel.user_id == UserModel.id)
                         .where(
                             ClassroomMemberModel.classroom_id == classroom_id,
+                            ClassroomMemberModel.member_role == "student",
                             ClassroomMemberModel.status == "active",
                             UserModel.status == "active",
                             UserModel.deleted_at.is_(None),
@@ -454,6 +491,16 @@ class FileDistributionService:
             )
             if user is None:
                 raise DistributionTargetError(f"未找到目标用户 '{user_val}'")
+            if not self.is_global_distributor:
+                own_class_ids = self._classrooms_query().with_only_columns(ClassroomModel.id)
+                membership = await self.db.scalar(select(ClassroomMemberModel.user_id).where(
+                    ClassroomMemberModel.classroom_id.in_(own_class_ids),
+                    ClassroomMemberModel.user_id == user.id,
+                    ClassroomMemberModel.member_role == "student",
+                    ClassroomMemberModel.status == "active",
+                ).limit(1))
+                if membership is None:
+                    raise DistributionPermissionError("教师只能向自己任教班级的学生直接分发文件")
             return [user], f"用户：{user.display_name} ({user.identity_id})"
 
         else:

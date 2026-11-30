@@ -63,6 +63,7 @@ const mockUser = (roles: string[] = ["student"]): UserProfile => ({
 
 describe("FilesPanel", () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     window.localStorage.clear();
     vi.mocked(api.getStorageUsage).mockResolvedValue(usage);
     vi.mocked(api.listStorageFiles).mockResolvedValue({ items: [] });
@@ -72,6 +73,7 @@ describe("FilesPanel", () => {
     vi.mocked(api.getCurrentUser).mockResolvedValue(mockUser(["student"]));
     vi.mocked(api.getDistributionTargets).mockResolvedValue({
       summary: { student_count: 42, guest_count: 5, admin_count: 2, total_user_count: 50 },
+      scope: "own_classrooms",
       roles: [{ code: "student", name: "全体学生", description: "" }],
       classrooms: [{ id: "class-1", name: "NLP自然语言处理1班", workspace_id: "ws-1", student_count: 30 }],
     });
@@ -528,6 +530,91 @@ function upload(files: File[]) {
     await waitFor(() => expect(api.acceptFileTransfer).toHaveBeenCalledWith("transfer-1"));
   });
 
+  it.each(["admin", "developer", "teacher"])("limits distribution options for %s", async (role) => {
+    vi.mocked(api.getCurrentUser).mockResolvedValue(mockUser([role]));
+    vi.mocked(api.listStorageFiles).mockResolvedValue({ items: [{
+      id: "file-1", name: "lesson.md", kind: "file", mime_type: "text/markdown",
+      size_bytes: 42, created_at: null, updated_at: null,
+    }] });
+    render(<FilesPanel workspaceId="workspace-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "发送 lesson.md" }));
+    if (role === "admin") {
+      expect(screen.queryByRole("button", { name: "群发（选择对象 / 用户类型）" })).not.toBeInTheDocument();
+      return;
+    }
+    fireEvent.click(await screen.findByRole("button", { name: "群发（选择对象 / 用户类型）" }));
+    await screen.findByText("指定班级");
+    if (role === "developer") {
+      expect(screen.getByText(/全体用户/)).toBeVisible();
+    } else {
+      expect(screen.queryByText(/全体用户/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/某一角色类别/)).not.toBeInTheDocument();
+    }
+  });
+
+  it("shows a dismissible send failure reminder without clearing recipient", async () => {
+    vi.mocked(api.getCurrentUser).mockResolvedValue(mockUser(["student"]));
+    vi.mocked(api.listStorageFiles).mockResolvedValue({ items: [{ id: "file-1", name: "lesson.md", kind: "file", mime_type: "text/markdown", size_bytes: 42, created_at: null, updated_at: null }] });
+    vi.mocked(api.lookupTransferRecipient).mockResolvedValue({ identity_id: "NV7ABC234DEF567", display_name: "小明" });
+    vi.mocked(api.preflightFileTransfer).mockResolvedValue({ can_receive: true, reason: "" });
+    vi.mocked(api.createFileTransfer).mockRejectedValueOnce(new Error("发送过于频繁，每分钟最多 10 次，请稍后重试"));
+    render(<FilesPanel workspaceId="workspace-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "发送 lesson.md" }));
+    fireEvent.change(screen.getByLabelText(/接收人.*ID/), { target: { value: "NV7ABC234DEF567" } });
+    fireEvent.click(screen.getByRole("button", { name: "查询接收人" }));
+    await screen.findByText("小明");
+    fireEvent.click(screen.getByRole("button", { name: "确认发送" }));
+    const reminder = await screen.findByRole("alertdialog", { name: "文件未发送" });
+    expect(reminder).toHaveTextContent("每分钟最多 10 次");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(screen.getByText("小明")).toBeVisible();
+  });
+
+  it("uses ordinary consent transfer for teacher single send outside class", async () => {
+    vi.mocked(api.getCurrentUser).mockResolvedValue(mockUser(["teacher"]));
+    vi.mocked(api.listStorageFiles).mockResolvedValue({ items: [{ id: "file-1", name: "lesson.md", kind: "file", mime_type: "text/markdown", size_bytes: 42, created_at: null, updated_at: null }] });
+    vi.mocked(api.lookupTransferRecipient).mockResolvedValue({ identity_id: "NV7ABC234DEF567", display_name: "另一位教师" });
+    vi.mocked(api.preflightFileTransfer).mockResolvedValue({ can_receive: true, reason: "" });
+    render(<FilesPanel workspaceId="workspace-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "发送 lesson.md" }));
+    await screen.findByRole("button", { name: "单发（指定用户）" });
+    fireEvent.change(screen.getByLabelText("接收人身份 ID 或用户名"), { target: { value: "other-teacher" } });
+    fireEvent.click(screen.getByRole("button", { name: "查询接收人" }));
+    await screen.findByText("另一位教师");
+    fireEvent.click(screen.getByRole("button", { name: "确认发送" }));
+    await waitFor(() => expect(api.createFileTransfer).toHaveBeenCalledWith(expect.objectContaining({ recipient_identity_id: "NV7ABC234DEF567", source_file_id: "file-1" })));
+    expect(api.distributeFile).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes failed class loading and permits retry", async () => {
+    vi.mocked(api.getCurrentUser).mockResolvedValue(mockUser(["teacher"]));
+    vi.mocked(api.getDistributionTargets).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(api.listStorageFiles).mockResolvedValue({ items: [{ id: "file-1", name: "lesson.md", kind: "file", mime_type: "text/markdown", size_bytes: 42, created_at: null, updated_at: null }] });
+    render(<FilesPanel workspaceId="workspace-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "发送 lesson.md" }));
+    fireEvent.click(await screen.findByRole("button", { name: "群发（选择对象 / 用户类型）" }));
+    expect(await screen.findByText("无法加载可分发班级，请重试")).toBeVisible();
+    expect(screen.queryByText(/暂无可分发的任教班级/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "确认群发" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "重试加载班级" }));
+    expect(await screen.findByText("NLP自然语言处理1班 (30人)")).toBeVisible();
+    expect(screen.getByRole("button", { name: "确认群发" })).toBeEnabled();
+  });
+
+  it("shows empty classrooms only after a successful empty response", async () => {
+    vi.mocked(api.getCurrentUser).mockResolvedValue(mockUser(["teacher"]));
+    const targets = await api.getDistributionTargets();
+    vi.mocked(api.getDistributionTargets).mockResolvedValue({ ...targets, classrooms: [] });
+    vi.mocked(api.listStorageFiles).mockResolvedValue({ items: [{ id: "file-1", name: "lesson.md", kind: "file", mime_type: "text/markdown", size_bytes: 42, created_at: null, updated_at: null }] });
+    render(<FilesPanel workspaceId="workspace-1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "发送 lesson.md" }));
+    fireEvent.click(await screen.findByRole("button", { name: "群发（选择对象 / 用户类型）" }));
+    expect(await screen.findByText(/暂无可分发的任教班级/)).toBeVisible();
+    expect(screen.queryByText("无法加载可分发班级，请重试")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "确认群发" })).toBeDisabled();
+  });
+
   it("allows teacher to single send file to recipient with direct delivery", async () => {
     vi.mocked(api.getCurrentUser).mockResolvedValue(mockUser(["teacher"]));
     vi.mocked(api.listStorageFiles).mockResolvedValue({ items: [{
@@ -568,6 +655,7 @@ function upload(files: File[]) {
     await waitFor(() => expect(api.lookupTransferRecipient).toHaveBeenCalledWith("nv7abc234def567"));
     expect(await screen.findByText("小明")).toBeVisible();
 
+    fireEvent.click(screen.getByRole("checkbox"));
     fireEvent.click(screen.getByRole("button", { name: "确认发送" }));
 
     await waitFor(() => expect(api.distributeFile).toHaveBeenCalledWith({
@@ -616,9 +704,10 @@ function upload(files: File[]) {
     expect(await screen.findByRole("button", { name: "群发（选择对象 / 用户类型）" })).toBeVisible();
 
     fireEvent.click(screen.getByRole("button", { name: "群发（选择对象 / 用户类型）" }));
-    expect(await screen.findByText("全体学生 (42人)")).toBeVisible();
+    expect(screen.queryByText("全体学生 (42人)")).not.toBeInTheDocument();
     expect(screen.getByText("指定班级")).toBeVisible();
 
+    fireEvent.click(screen.getByRole("checkbox"));
     fireEvent.click(screen.getByLabelText("指定班级"));
     expect(screen.getByText("NLP自然语言处理1班 (30人)")).toBeVisible();
 
