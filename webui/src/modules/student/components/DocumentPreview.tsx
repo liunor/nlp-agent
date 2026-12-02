@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { BookMarked, Download, X } from "lucide-react";
 import { api, storageFileDownloadUrl } from "@/platform/http/api";
 import type { ImportedFile } from "./importedFiles";
-import { previewFile, MAX_PREVIEW_CHARS, MAX_PREVIEW_BYTES, type FilesPanelPreviewRequest } from "./document-import";
+import { visualFileKind, previewFile, MAX_PREVIEW_CHARS, MAX_PREVIEW_BYTES, type FilesPanelPreviewRequest } from "./document-import";
+import { ImageFilePreview, OfficeFilePreview } from "./VisualFilePreview";
 import { FileSpaceReader } from "./FileSpaceReader";
 import { filePresentation } from "./file-presentation";
 import { DocumentCodeView } from "./DocumentCodeView";
@@ -17,7 +18,8 @@ export function ImportedDocumentPreview({ file, children }: { file: ImportedFile
 }
 
 export function RemoteDocumentPreview({ request, onClose }: { request: FilesPanelPreviewRequest; onClose: () => void }) {
-  const structured = request.source === "storage" && /\.(pdf|docx|xlsx|png|jpe?g|webp)$/i.test(request.name);
+  const visualKind = visualFileKind(request.name, request.mediaType);
+  const structured = visualKind !== null;
   const [fullReader, setFullReader] = useState(false);
   const [result, setResult] = useState<{ request: FilesPanelPreviewRequest; file?: ImportedFile; error?: string } | null>(null);
   const file = result?.request === request ? result.file : null;
@@ -40,6 +42,12 @@ export function RemoteDocumentPreview({ request, onClose }: { request: FilesPane
     }).catch((reason: unknown) => { if (active) setResult({ request, error: reason instanceof Error ? reason.message : "无法读取文件" }); });
     return () => { active = false; controller.abort(); };
   }, [request, structured]);
+  if (structured && request.source !== "storage") return <section className="files-panel-preview">
+    <header className="files-panel-preview-header"><strong>{request.name}</strong><a href={request.url} download>下载</a></header>
+    {visualKind === "docx" || visualKind === "xlsx" ? <OfficeFilePreview key={request.url} source={request.url} name={request.name} kind={visualKind} />
+      : visualKind === "image" ? <ImageFilePreview key={request.url} src={request.url} name={request.name} />
+      : <iframe title={`预览 ${request.name}`} src={request.url} className="docx-file-frame" />}
+  </section>;
   if (structured || fullReader) return <FileSpaceReader fileId={request.id} name={request.name} workspaceId={request.workspaceId} />;
   if (error) return <div className="files-panel-error" role="alert">{error}
     {request.source === "storage" && <><button type="button" onClick={() => setFullReader(true)}>尝试分段读取</button><a href={storageFileDownloadUrl(request.id, request.workspaceId)} download><Download size={14} />下载文件</a></>}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Pencil } from "lucide-react";
+import { Pencil, FolderOpen, Save } from "lucide-react";
 
 import { CaptureUpdateAction, Excalidraw, Footer, loadLibraryFromBlob, MainMenu, restoreElements } from "@excalidraw/excalidraw";
 import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types";
@@ -108,10 +108,13 @@ interface WhiteboardLibraryHover extends WhiteboardLibraryTooltipPosition {
   name: string;
 }
 
-export function ExcalidrawAdapter({ initialScene, onChange, canManageLibrary = false, onLibraryLoadError, onLibraryLoadReady, onLibraryPublishError, presentRequest }: {
+export function ExcalidrawAdapter({ initialScene, onChange, canManageLibrary = false, allowLocalFiles = true, onSaveRequest, onLoadRequest, onLibraryLoadError, onLibraryLoadReady, onLibraryPublishError, presentRequest }: {
   initialScene: StoredWhiteboardScene | null;
   onChange: (scene: ExcalidrawSceneChange) => void;
   canManageLibrary?: boolean;
+  allowLocalFiles?: boolean;
+  onSaveRequest?: () => void;
+  onLoadRequest?: () => void;
   onLibraryLoadError?: (error: WhiteboardLibraryLoadError) => void;
   onLibraryLoadReady?: () => void;
   onLibraryPublishError?: (message: string | null) => void;
@@ -619,6 +622,7 @@ export function ExcalidrawAdapter({ initialScene, onChange, canManageLibrary = f
 
   return <section ref={panelRef} className={`whiteboard-panel${canManageLibrary ? " whiteboard-can-manage-library" : ""}`} aria-label="白板绘图">
     <Excalidraw
+      UIOptions={{ canvasActions: { loadScene: false, saveToActiveFile: false, export: false, saveAsImage: allowLocalFiles } }}
       initialData={initialData}
       langCode="zh-CN"
       onChange={handleSceneChange}
@@ -628,10 +632,9 @@ export function ExcalidrawAdapter({ initialScene, onChange, canManageLibrary = f
       validateEmbeddable={() => false}
     >
       <MainMenu>
-        <MainMenu.DefaultItems.LoadScene />
-        <MainMenu.DefaultItems.SaveToActiveFile />
-        <MainMenu.DefaultItems.Export />
-        <MainMenu.DefaultItems.SaveAsImage />
+        <MainMenu.Item icon={<FolderOpen size={16}/>} shortcut="Ctrl+O" onClick={onLoadRequest}>打开…</MainMenu.Item>
+        <MainMenu.Item icon={<Save size={16}/>} shortcut="Ctrl+S" onClick={onSaveRequest}>保存到…</MainMenu.Item>
+        {allowLocalFiles && <MainMenu.DefaultItems.SaveAsImage />}
         <MainMenu.DefaultItems.SearchMenu />
         <WhiteboardHelpMenuItem onOpen={openHelp} />
         <MainMenu.DefaultItems.ClearCanvas />

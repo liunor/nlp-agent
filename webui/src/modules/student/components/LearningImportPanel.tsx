@@ -1,7 +1,9 @@
+import { storageFileDownloadUrl } from "@/platform/http/api";
+import { createPortal } from "react-dom";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from "react";
-import { BookMarked, FileCode2, FileText, FileUp, FolderOpen, Trash2, X } from "lucide-react";
+import { BookMarked, FileCode2, FileText, FileUp, Trash2, X } from "lucide-react";
 import { importedFilesStorageKey, loadImportedFiles, type ImportedFile } from "./importedFiles";
-import { ACCEPT_ATTRIBUTE, MAX_PREVIEW_BYTES, formatBytes, isSupportedFile, previewFile, type FilesPanelPreviewRequest } from "./document-import";
+import { visualFileKind, ACCEPT_ATTRIBUTE, MAX_PREVIEW_BYTES, formatBytes, isSupportedFile, previewFile, type FilesPanelPreviewRequest } from "./document-import";
 import { createUuid } from "@/shared/utils/uuid";
 import { DocumentTabs } from "./DocumentTabs";
 import { ImportedDocumentPreview, RemoteDocumentPreview } from "./DocumentPreview";
@@ -12,8 +14,8 @@ type OpenDocument = { id: string; name: string } & (
   { kind: "local"; file: File } | { kind: "text"; file: ImportedFile }
 );
 
-export function LearningImportPanel({ userId, workspaceId, previewRequest }: {
-  userId: string | null; workspaceId: string; previewRequest?: FilesPanelPreviewRequest | null;
+export function LearningImportPanel({ toolbarContainer, userId, workspaceId, previewRequest }: {
+  toolbarContainer?: HTMLDivElement | null; userId: string | null; workspaceId: string; previewRequest?: FilesPanelPreviewRequest | null;
 }) {
   const key = importedFilesStorageKey(userId, workspaceId);
   const [files, setFiles] = useState<ImportedFile[]>(() => loadImportedFiles(key));
@@ -72,7 +74,7 @@ export function LearningImportPanel({ userId, workspaceId, previewRequest }: {
       const imported: ImportedFile[] = [], opened: OpenDocument[] = [], problems: string[] = [];
       for (const file of selected) {
         try {
-          if (/\.(pdf|docx)$/i.test(file.name)) {
+          if (visualFileKind(file.name, file.type)) {
             const id = createUuid(); opened.push({ id, name: file.name, kind: "local", file }); continue;
           }
           if (!isSupportedFile(file)) { problems.push(file.name + "：不支持的格式"); continue; }
@@ -103,13 +105,16 @@ export function LearningImportPanel({ userId, workspaceId, previewRequest }: {
   };
   const onInputChange = (event: ChangeEvent<HTMLInputElement>) => { void importFiles(event.target.files ?? []); event.target.value = ""; };
   const sortedFiles = useMemo(() => [...files].sort((a,b) => b.importedAt - a.importedAt), [files]);
+  const activeDocument = documents.find(doc => doc.id === activeId);
+  const downloadUrl = activeDocument?.kind === "remote" ? (activeDocument.request.source === "storage" ? storageFileDownloadUrl(activeDocument.request.id, activeDocument.request.workspaceId) : activeDocument.request.url) : null;
   const canClearLocal = pendingImports > 0 || files.length > 0 || documents.some(doc => doc.kind === "local");
   return <section className={["files-panel file-document-workspace", dragging && "dragging"].filter(Boolean).join(" ")} aria-label="文件工具"
     onDragEnter={event => { if (event.dataTransfer?.types?.length && !event.dataTransfer.types.includes("Files")) return; event.preventDefault(); dragDepth.current++; setDragging(true); }}
     onDragOver={event => event.preventDefault()}
     onDragLeave={event => { event.preventDefault(); dragDepth.current = Math.max(0, dragDepth.current-1); if (!dragDepth.current) setDragging(false); }}
     onDragEnd={() => { dragDepth.current = 0; setDragging(false); }} onDrop={onDrop}>
-    <header className="files-panel-toolbar"><div><FolderOpen size={17} /><strong>文档阅读</strong></div><div className="files-panel-actions"><button type="button" onClick={() => inputRef.current?.click()}><FileUp size={15} />导入</button>{canClearLocal && <button type="button" className="danger" onClick={clearAll}><Trash2 size={15} />清空</button>}</div><input ref={inputRef} type="file" multiple accept={ACCEPT_ATTRIBUTE} aria-label="选择本地文件" onChange={onInputChange} /></header>
+    {toolbarContainer ? createPortal(<div className="file-import-toolbar">{documents.length > 0 && <DocumentTabs documents={documents} activeId={activeId} prefix={prefix} onSelect={setActiveId} onClose={closeDocument} onReorder={reorder} />}<div className="files-panel-actions">{downloadUrl && <a href={downloadUrl} download>下载</a>}<button type="button" onClick={() => inputRef.current?.click()}><FileUp size={15} />导入</button>{canClearLocal && <button type="button" className="danger" onClick={clearAll}><Trash2 size={15} />清空</button>}</div><input ref={inputRef} type="file" multiple accept={ACCEPT_ATTRIBUTE} aria-label="选择本地文件" onChange={onInputChange} /></div>, toolbarContainer) : <header className="file-import-toolbar"><div className="files-panel-actions">{downloadUrl && <a href={downloadUrl} download>下载</a>}<button type="button" onClick={() => inputRef.current?.click()}><FileUp size={15} />导入</button>{canClearLocal && <button type="button" className="danger" onClick={clearAll}><Trash2 size={15} />清空</button>}</div><input ref={inputRef} type="file" multiple accept={ACCEPT_ATTRIBUTE} aria-label="选择本地文件" onChange={onInputChange} /></header>}
+
     {error && <div className="files-panel-error" role="alert">{error}<button type="button" aria-label="关闭提示" onClick={() => setError("")}><X size={14} /></button></div>}
     {sortedFiles.length > 0 && <ul className="files-panel-list" aria-label="已导入文件">{sortedFiles.map(file => {
       const Icon = file.language === "markdown" ? BookMarked : file.language === "code" ? FileCode2 : FileText;
@@ -119,7 +124,7 @@ export function LearningImportPanel({ userId, workspaceId, previewRequest }: {
       </li>;
     })}</ul>}
     {documents.length > 0 ? <>
-      <DocumentTabs documents={documents} activeId={activeId} prefix={prefix} onSelect={setActiveId} onClose={closeDocument} onReorder={reorder} />
+      {!toolbarContainer && <DocumentTabs documents={documents} activeId={activeId} prefix={prefix} onSelect={setActiveId} onClose={closeDocument} onReorder={reorder} />}
       {documents.map(doc => <div key={doc.id} className="file-reader-pane" id={`${prefix}-panel-${doc.id}`} role="tabpanel" aria-labelledby={`${prefix}-tab-${doc.id}`} hidden={activeId !== doc.id}>
         {doc.kind === "remote" ? <RemoteDocumentPreview request={doc.request} onClose={() => closeDocument(doc.id)} /> : doc.kind === "local" ? <LocalFileReader file={doc.file} onClose={() => closeDocument(doc.id)} /> : <ImportedDocumentPreview file={doc.file} />}
       </div>)}

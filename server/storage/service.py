@@ -774,6 +774,9 @@ class StorageService:
             raise StorageNameConflict("同一文件夹中已经存在同名项目")
         item.display_name = name
         await self.db.flush()
+        # Server-generated update timestamps expire after UPDATE; refresh them
+        # before synchronous serialization under AsyncSession.
+        await self.db.refresh(item)
         return self.serialize(item)
 
     async def delete(self, file_id: str) -> None:

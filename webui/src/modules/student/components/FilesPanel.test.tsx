@@ -37,6 +37,8 @@ vi.mock("@/platform/http/api", () => ({
   storageFileDownloadUrl: (fileId: string, workspaceId?: string) => `/api/v1/storage/files/${fileId}/download${workspaceId ? `?workspace_id=${workspaceId}` : ""}`,
 }));
 
+vi.mock("docx-preview", () => ({ renderAsync: vi.fn().mockResolvedValue(undefined) }));
+
 vi.mock("./DocumentCodeView", () => ({
   DocumentCodeView: ({ code, language }: { code: string; language: string }) => <pre data-testid="code-preview" data-language={language}>{code}</pre>,
 }));
@@ -89,13 +91,105 @@ describe("FilesPanel", () => {
     vi.unstubAllGlobals();
   });
 
+  it("keeps an upload quota failure visible after refreshing the list", async () => {
+    vi.mocked(api.uploadStorageFile).mockRejectedValueOnce(new Error("个人文件空间不足，请清理文件后重试"));
+    const view = render(<FilesPanel workspaceId="workspace-1" />);
+    await screen.findByText("此文件夹为空");
+    const before = vi.mocked(api.listStorageFiles).mock.calls.length;
+    fireEvent.change(view.container.querySelector(".storage-manager-toolbar input[type=file]")!, { target: { files: [new File(["test"], "test.txt")] } });
+    await waitFor(() => expect(api.listStorageFiles).toHaveBeenCalledTimes(before + 1));
+    expect(await screen.findByRole("alert")).toHaveTextContent("个人文件空间不足");
+  });
+
+  it.each(["warning", "critical", "full"] as const)("shows %s storage status while collapsed", async state => {
+    vi.mocked(api.getStorageUsage).mockResolvedValue({ ...usage, core: { ...usage.core, state } , files: { ...usage.files, state: "normal" } });
+    render(<FilesPanel />);
+    const status = await screen.findByRole("status", { name: "空间容量提醒" });
+    expect(status).toHaveAttribute("data-state", state);
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+  });
+
+  it("creates folders in a focused dialog and retains errors for correction", async () => {
+    vi.mocked(api.createStorageFolder).mockRejectedValueOnce(new Error("同名文件夹已存在")).mockResolvedValueOnce({id:"new"} as never);
+    render(<FilesPanel workspaceId="w" />);
+    fireEvent.click(screen.getByRole("button",{name:"新建文件夹"}));
+    const dialog = screen.getByRole("dialog",{name:"新建文件夹"});
+    fireEvent.click(within(dialog).getByRole("button",{name:"创建文件夹"}));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("同名文件夹已存在");
+    fireEvent.change(within(dialog).getByRole("textbox"),{target:{value:"课程资料"}});
+    fireEvent.click(within(dialog).getByRole("button",{name:"创建文件夹"}));
+    await waitFor(()=>expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(api.createStorageFolder).toHaveBeenLastCalledWith("课程资料","w",undefined);
+  });
+  it("renames files in a dialog without replacing the file row", async () => {
+    vi.mocked(api.listStorageFiles).mockResolvedValue({items:[{id:"doc",kind:"file",name:"report.docx",size_bytes:1}] as never});
+    vi.mocked(api.renameStorageFile).mockResolvedValue({} as never);
+    render(<FilesPanel workspaceId="w" />);
+    fireEvent.click(await screen.findByRole("button",{name:"重命名 report.docx"}));
+    const dialog=screen.getByRole("dialog",{name:"重命名文件"});
+    expect(screen.getByRole("button",{name:"查看 report.docx",hidden:true})).toBeInTheDocument();
+    fireEvent.change(within(dialog).getByRole("textbox"),{target:{value:"课程报告.docx"}});
+    fireEvent.submit(within(dialog).getByRole("textbox").closest("form")!);
+    await waitFor(()=>expect(api.renameStorageFile).toHaveBeenCalledWith("doc","课程报告.docx","w"));
+  });
+
+  it("routes Excalidraw files to the whiteboard instead of the text reader", async () => {
+    vi.mocked(api.listStorageFiles).mockResolvedValue({items:[{id:"board",kind:"file",name:"画布.EXCALIDRAW",size_bytes:50}] as never});
+    const listener=vi.fn();window.addEventListener("file-space:open-whiteboard",listener);
+    try {
+      render(<FilesPanel userId="student" workspaceId="w" />);
+      fireEvent.click(await screen.findByRole("button",{name:"查看 画布.EXCALIDRAW"}));
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener.mock.calls[0][0].detail).toMatchObject({userId:"student",workspaceId:"w",file:{id:"board",name:"画布.EXCALIDRAW"}});
+      expect(api.readStorageFile).not.toHaveBeenCalled();
+      expect(screen.getByRole("tab",{name:"我的文件"})).toHaveAttribute("aria-selected","true");
+    } finally {window.removeEventListener("file-space:open-whiteboard",listener);}
+  });
+
   it("shows independent Windows-like meters for core and personal file space", async () => {
     render(<FilesPanel workspaceId="workspace-1" />);
 
+    fireEvent.click(screen.getByRole("button", { name: "文件空间" }));
     expect(await screen.findByRole("progressbar", { name: "通用空间" })).toHaveAttribute("aria-valuenow", "90");
     expect(screen.getByRole("progressbar", { name: "个人文件" })).toHaveAttribute("aria-valuenow", "95");
     expect(screen.getByRole("progressbar", { name: "通用空间" }).parentElement).toHaveClass("critical");
     expect(api.getStorageUsage).toHaveBeenCalledWith("workspace-1");
+  });
+
+  it("collapses space details by default and supports keyboard disclosure", async () => {
+    const user = userEvent.setup();
+    render(<FilesPanel workspaceId="workspace-1" />);
+    await screen.findByText("此文件夹为空");
+    const trigger = screen.getByRole("button", { name: "文件空间" });
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("progressbar", { name: "通用空间" })).toBeInTheDocument();
+    await user.keyboard(" ");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+  });
+
+  it("groups tabs and actions without a duplicate root breadcrumb", async () => {
+    render(<FilesPanel workspaceId="workspace-1" />);
+    await screen.findByText("此文件夹为空");
+    const toolbar = screen.getByRole("group", { name: "文件导航与操作" });
+    expect(within(toolbar).getByRole("button", { name: "文件空间" })).toBeInTheDocument();
+    expect(within(toolbar).getByRole("tab", { name: "我的文件" })).toBeInTheDocument();
+    expect(within(toolbar).getByRole("button", { name: "上传" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "刷新空间用量" })).not.toBeInTheDocument();
+    vi.mocked(api.getStorageUsage).mockClear();
+    vi.mocked(api.listStorageFiles).mockClear();
+    fireEvent.click(within(toolbar).getByRole("button", { name: "刷新文件列表" }));
+    await waitFor(() => expect(api.listStorageFiles).toHaveBeenCalledTimes(1));
+    expect(api.getStorageUsage).toHaveBeenCalledTimes(1);
+    expect(screen.queryByLabelText("当前文件夹路径")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "学习文档导入" }));
+    expect(screen.queryByRole("button", { name: "新建文件夹" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "我的文件" }));
+    expect(within(toolbar).getByRole("button", { name: "新建文件夹" })).toBeInTheDocument();
   });
 
   it("refreshes files and usage after sandbox execution changes platform files", async () => {
@@ -213,6 +307,16 @@ describe("FilesPanel", () => {
     expect(screen.queryByRole("button", { name: "清空" })).not.toBeInTheDocument();
     expect(await screen.findByRole("tabpanel", { name: "教材.md" })).toHaveTextContent("textbook content");
     expect(api.deleteStorageFile).not.toHaveBeenCalled();
+  });
+
+  it.each(["成绩.xlsx", "照片.jpg", "截图.png"])("opens a local %s without uploading it", async name => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("about:blank#local-image");
+    render(<FilesPanel userId="alice" workspaceId="w" />);
+    upload([new File(["local content"], name)]);
+    expect(await screen.findByRole("tab", { name })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: `本地阅读 ${name}` })).toBeInTheDocument();
+    expect(api.uploadStorageFile).not.toHaveBeenCalled();
+    expect(localStorage.getItem("nlp-agent.imported-files.v1:alice:w")).toBeNull();
   });
 
   it("can clear the first asynchronous import and ignores its late result", async () => {

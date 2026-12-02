@@ -48,6 +48,18 @@ import { storageKeyForUser } from "./storage";
 import { resetBundledLibrariesCache } from "./ExcalidrawAdapter";
 
 describe("WhiteboardPanel", () => {
+  it("does not restore or persist browser scenes for students and disables local actions", async () => {
+    localStorage.setItem(storageKeyForUser("student-cloud"), JSON.stringify({schemaVersion:1,elements:[{id:"legacy",type:"rectangle"}],appState:{},files:{}}));
+    const previous = localStorage.getItem(storageKeyForUser("student-cloud"));
+    render(<WhiteboardPanel userId="student-cloud" workspaceId="w" />);
+    expect(excalidraw.render.mock.calls.at(-1)?.[0]).toMatchObject({ UIOptions: {canvasActions:{loadScene:false,saveToActiveFile:false,export:false,saveAsImage:false}} });
+    fireEvent.click(screen.getByRole("button",{name:"模拟绘图"}));
+    act(()=>{vi.advanceTimersByTime(300);});
+    expect(localStorage.getItem(storageKeyForUser("student-cloud"))).toBe(previous);
+    expect(screen.getByRole("button",{name:/保存到/})).toBeInTheDocument();
+  });
+
+
   beforeEach(() => {
     localStorage.clear();
     excalidraw.render.mockClear();
@@ -74,7 +86,7 @@ describe("WhiteboardPanel", () => {
       files: {},
     }));
 
-    render(<WhiteboardPanel userId="student-1" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
 
     expect(excalidraw.render).toHaveBeenCalledWith(expect.objectContaining({
       initialData: expect.objectContaining({ elements: [{ id: "saved-1", type: "rectangle" }] }),
@@ -97,7 +109,7 @@ describe("WhiteboardPanel", () => {
       files: {},
     }));
 
-    render(<WhiteboardPanel userId="student-1" onSceneChange={onSceneChange} />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" onSceneChange={onSceneChange} />);
 
     expect(excalidraw.render.mock.calls.at(-1)?.[0]).toEqual(expect.objectContaining({
       initialData: expect.objectContaining({
@@ -123,8 +135,8 @@ describe("WhiteboardPanel", () => {
       files: {},
     }));
 
-    const view = render(<WhiteboardPanel userId="student-1" />);
-    view.rerender(<WhiteboardPanel userId="student-2" />);
+    const view = render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
+    view.rerender(<WhiteboardPanel allowLocalFiles userId="student-2" />);
 
     expect(excalidraw.render.mock.calls.at(-1)?.[0]).toEqual(expect.objectContaining({
       initialData: expect.objectContaining({ elements: [{ id: "saved-2", type: "ellipse" }] }),
@@ -132,7 +144,7 @@ describe("WhiteboardPanel", () => {
   });
 
   it("shows only supported shortcuts in the in-product help", () => {
-    render(<WhiteboardPanel userId="student-1" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
 
     expect(screen.getByTestId("whiteboard-main-menu")).toBeInTheDocument();
     const helpButtons = screen.getAllByRole("button", { name: "帮助" });
@@ -159,7 +171,7 @@ describe("WhiteboardPanel", () => {
   });
 
   it("routes the help shortcut to the filtered in-product dialog", () => {
-    render(<WhiteboardPanel userId="student-1" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
 
     fireEvent.keyDown(screen.getByRole("region", { name: "白板绘图" }), { key: "?", shiftKey: true });
 
@@ -275,7 +287,7 @@ describe("WhiteboardPanel", () => {
     const blob = new Blob([JSON.stringify({ type: "excalidrawlib", version: 2, libraryItems: [] })], { type: "application/json" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) }));
 
-    render(<WhiteboardPanel userId="teacher-1" canManageLibrary />);
+    render(<WhiteboardPanel allowLocalFiles userId="teacher-1" canManageLibrary />);
     const props = excalidraw.render.mock.calls.at(-1)?.[0] as {
       excalidrawAPI?: (api: { updateLibrary: typeof updateLibrary }) => void;
       onLibraryChange?: (items: unknown[]) => void | Promise<unknown>;
@@ -310,7 +322,7 @@ describe("WhiteboardPanel", () => {
     const blob = new Blob([JSON.stringify({ type: "excalidrawlib", version: 2, libraryItems: [] })], { type: "application/json" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) }));
 
-    render(<WhiteboardPanel userId="teacher-1" canManageLibrary />);
+    render(<WhiteboardPanel allowLocalFiles userId="teacher-1" canManageLibrary />);
     const props = excalidraw.render.mock.calls.at(-1)?.[0] as {
       excalidrawAPI?: (api: { updateLibrary: typeof updateLibrary }) => void;
       onLibraryChange?: (items: unknown[]) => void | Promise<unknown>;
@@ -342,7 +354,7 @@ describe("WhiteboardPanel", () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<WhiteboardPanel userId="student-1" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
     const props = excalidraw.render.mock.calls.at(-1)?.[0] as { excalidrawAPI?: (api: { updateLibrary: typeof updateLibrary }) => void };
     props.excalidrawAPI?.({ updateLibrary });
 
@@ -363,7 +375,7 @@ describe("WhiteboardPanel", () => {
     expect(updateLibrary.mock.calls.slice(1).every(([options]) => options.merge === true && options.defaultStatus === "published")).toBe(true);
 
     const secondUpdateLibrary = vi.fn().mockResolvedValue([]);
-    render(<WhiteboardPanel userId="student-2" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-2" />);
     const secondProps = excalidraw.render.mock.calls.at(-1)?.[0] as { excalidrawAPI?: (api: { updateLibrary: typeof secondUpdateLibrary }) => void };
     secondProps.excalidrawAPI?.({ updateLibrary: secondUpdateLibrary });
     await waitFor(() => expect(secondUpdateLibrary).toHaveBeenCalled());
@@ -387,7 +399,7 @@ describe("WhiteboardPanel", () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<WhiteboardPanel userId="student-1" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
     const props = excalidraw.render.mock.calls.at(-1)?.[0] as { excalidrawAPI?: (api: { updateLibrary: typeof updateLibrary }) => void };
     props.excalidrawAPI?.({ updateLibrary });
 
@@ -405,7 +417,7 @@ describe("WhiteboardPanel", () => {
     const blob = new Blob([JSON.stringify({ type: "excalidrawlib", version: 2, libraryItems: [] })], { type: "application/json" });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) }));
 
-    render(<StrictMode><WhiteboardPanel userId="student-1" /></StrictMode>);
+    render(<StrictMode><WhiteboardPanel allowLocalFiles userId="student-1" /></StrictMode>);
     const props = excalidraw.render.mock.calls.at(-1)?.[0] as { excalidrawAPI?: (api: { updateLibrary: typeof updateLibrary }) => void };
     props.excalidrawAPI?.({ updateLibrary });
 
@@ -421,7 +433,7 @@ describe("WhiteboardPanel", () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<WhiteboardPanel userId="student-1" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
     const props = excalidraw.render.mock.calls.at(-1)?.[0] as { excalidrawAPI?: (api: { updateLibrary: typeof updateLibrary }) => void };
     props.excalidrawAPI?.({ updateLibrary });
 
@@ -440,13 +452,13 @@ describe("WhiteboardPanel", () => {
       .mockResolvedValue({ ok: true, blob: () => Promise.resolve(blob) });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<WhiteboardPanel userId="student-1" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
     const firstProps = excalidraw.render.mock.calls.at(-1)?.[0] as { excalidrawAPI?: (api: { updateLibrary: typeof updateLibrary }) => void };
     firstProps.excalidrawAPI?.({ updateLibrary });
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(WHITEBOARD_LIBRARY_ASSETS.length));
 
     const secondUpdateLibrary = vi.fn().mockResolvedValue([]);
-    render(<WhiteboardPanel userId="student-2" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-2" />);
     const secondProps = excalidraw.render.mock.calls.at(-1)?.[0] as { excalidrawAPI?: (api: { updateLibrary: typeof secondUpdateLibrary }) => void };
     secondProps.excalidrawAPI?.({ updateLibrary: secondUpdateLibrary });
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(WHITEBOARD_LIBRARY_ASSETS.length * 2));
@@ -459,12 +471,12 @@ describe("WhiteboardPanel", () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error("offline"));
     vi.stubGlobal("fetch", fetchMock);
 
-    const view = render(<WhiteboardPanel userId="student-1" />);
+    const view = render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
     const firstProps = excalidraw.render.mock.calls.at(-1)?.[0] as { excalidrawAPI?: (api: { updateLibrary: ReturnType<typeof vi.fn> }) => void };
     firstProps.excalidrawAPI?.({ updateLibrary: vi.fn().mockResolvedValue([]) });
     await waitFor(() => expect(screen.getByText("部分教学素材加载失败，请刷新白板后重试。")).toBeInTheDocument());
 
-    view.rerender(<WhiteboardPanel userId="student-2" />);
+    view.rerender(<WhiteboardPanel allowLocalFiles userId="student-2" />);
 
     expect(screen.queryByText("部分教学素材加载失败，请刷新白板后重试。")).not.toBeInTheDocument();
   });
@@ -476,7 +488,7 @@ describe("WhiteboardPanel", () => {
     vi.stubGlobal("fetch", fetchMock);
     const updateLibrary = vi.fn().mockResolvedValue([]);
 
-    const view = render(<WhiteboardPanel userId="student-1" />);
+    const view = render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
     const props = excalidraw.render.mock.calls.at(-1)?.[0] as { excalidrawAPI?: (api: { updateLibrary: typeof updateLibrary }) => void };
     props.excalidrawAPI?.({ updateLibrary });
     view.unmount();
@@ -488,7 +500,7 @@ describe("WhiteboardPanel", () => {
   });
 
   it("writes scene changes to local storage for that user", () => {
-    render(<WhiteboardPanel userId="student-1" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
 
     fireEvent.click(screen.getByRole("button", { name: "模拟绘图" }));
     act(() => vi.advanceTimersByTime(250));
@@ -499,7 +511,7 @@ describe("WhiteboardPanel", () => {
   });
 
   it("flushes the latest scene when the page is hidden", () => {
-    render(<WhiteboardPanel userId="student-1" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
 
     fireEvent.click(screen.getByRole("button", { name: "模拟绘图" }));
     act(() => window.dispatchEvent(new Event("pagehide")));
@@ -513,7 +525,7 @@ describe("WhiteboardPanel", () => {
       throw new Error("quota exceeded");
     });
 
-    render(<WhiteboardPanel userId="student-1" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
     fireEvent.click(screen.getByRole("button", { name: "模拟绘图" }));
     act(() => window.dispatchEvent(new Event("pagehide")));
 
@@ -526,7 +538,7 @@ describe("WhiteboardPanel", () => {
       throw new Error("quota exceeded");
     });
 
-    render(<WhiteboardPanel userId="student-1" />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" />);
     fireEvent.click(screen.getByRole("button", { name: "模拟绘图" }));
     act(() => vi.advanceTimersByTime(250));
 
@@ -535,7 +547,7 @@ describe("WhiteboardPanel", () => {
   });
 
   it("does not mount an editable board for an unauthenticated user", () => {
-    render(<WhiteboardPanel userId={null} />);
+    render(<WhiteboardPanel allowLocalFiles userId={null} />);
 
     expect(excalidraw.render).not.toHaveBeenCalled();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -545,7 +557,7 @@ describe("WhiteboardPanel", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: () => Promise.resolve(new Blob(["{}"], { type: "application/json" })) }));
     const updateScene = vi.fn();
     const onSceneChange = vi.fn();
-    render(<WhiteboardPanel userId="student-1" onSceneChange={onSceneChange} />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" onSceneChange={onSceneChange} />);
     const props = excalidraw.render.mock.calls.at(-1)?.[0] as {
       onChange?: (elements: unknown, appState: unknown, files: unknown) => void;
       excalidrawAPI?: (api: { updateScene: typeof updateScene; updateLibrary: ReturnType<typeof vi.fn> }) => void;
@@ -568,7 +580,7 @@ describe("WhiteboardPanel", () => {
   it("forwards structured scene changes to page-level actions", () => {
     const onSceneChange = vi.fn();
 
-    render(<WhiteboardPanel userId="student-1" onSceneChange={onSceneChange} />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" onSceneChange={onSceneChange} />);
     fireEvent.click(screen.getByRole("button", { name: "模拟绘图" }));
 
     expect(onSceneChange).toHaveBeenCalledWith(expect.objectContaining({
@@ -588,7 +600,7 @@ describe("WhiteboardPanel", () => {
     };
     localStorage.setItem(storageKeyForUser("student-1"), JSON.stringify(savedScene));
 
-    render(<WhiteboardPanel userId="student-1" onSceneChange={onSceneChange} />);
+    render(<WhiteboardPanel allowLocalFiles userId="student-1" onSceneChange={onSceneChange} />);
 
     expect(onSceneChange).toHaveBeenCalledWith(savedScene);
   });

@@ -1,11 +1,12 @@
 import { expect, it, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
-import { zipSync, strToU8 } from "fflate";
-import { LocalFileReader, readLocalDocx } from "./LocalFileReader";
+import { LocalFileReader } from "./LocalFileReader";
 
-it("extracts local DOCX paragraphs and tables without rendering document markup", () => {
-  const zip = zipSync({ "word/document.xml": strToU8('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>&lt;script&gt;中文</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>42</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>') });
-  expect(readLocalDocx(zip)).toEqual(["<script>中文", "42"]);
+it.each(["local.docx", "local.xlsx"])("opens %s with the Office viewer", (name) => {
+  const file = new File(["not-a-real-archive"], name);
+  render(<LocalFileReader file={file} onClose={vi.fn()} />);
+  expect(screen.getByRole("region", { name: `文档预览 ${name}` })).toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("正在加载");
 });
 
 it("keeps a local PDF offline until the user explicitly requests upload", () => {
