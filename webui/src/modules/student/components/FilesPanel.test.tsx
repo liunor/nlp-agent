@@ -16,6 +16,7 @@ vi.mock("@/platform/http/api", () => ({
     uploadStorageFile: vi.fn(),
     renameStorageFile: vi.fn(),
     readStorageFile: vi.fn(),
+    readFileContent: vi.fn(),
     deleteStorageFile: vi.fn(),
     listStorageTrash: vi.fn(),
     restoreStorageFile: vi.fn(),
@@ -72,6 +73,16 @@ describe("FilesPanel", () => {
     window.localStorage.clear();
     vi.mocked(api.getStorageUsage).mockResolvedValue(usage);
     vi.mocked(api.listStorageFiles).mockResolvedValue({ items: [] });
+    vi.mocked(api.readFileContent).mockResolvedValue({
+      content: "",
+      blocks: [],
+      sha256: "default-sha",
+      unit: "page",
+      offset: 0,
+      next_offset: null,
+      truncated: false,
+      warnings: [],
+    });
     vi.mocked(api.listStorageTrash).mockResolvedValue({ items: [] });
     vi.mocked(api.getFileTransferSummary).mockResolvedValue({ pending_count: 0, notification_version: 0 });
     vi.mocked(api.getFileTransferUnreadSummary).mockResolvedValue({ pending_count: 0, unseen_accepted_count: 0, unread_count: 0, notification_version: 0 });
@@ -885,5 +896,54 @@ function upload(files: File[]) {
     expect(await screen.findByLabelText("未读")).toBeVisible();
     await waitFor(() => expect(api.markFileTransfersSeen).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(within(msgBtn).queryByText("3")).not.toBeInTheDocument());
+  });
+
+  it("places PDF page text toggle in the unified top toolbar and removes bottom clutter", async () => {
+    vi.mocked(api.listStorageFiles).mockResolvedValue({
+      items: [
+        { id: "pdf-1", kind: "file", name: "P02-1040.pdf", mime_type: "application/pdf", size_bytes: 1024, created_at: null, updated_at: null },
+        { id: "md-1", kind: "file", name: "notes.md", mime_type: "text/markdown", size_bytes: 20, created_at: null, updated_at: null },
+      ],
+    });
+    vi.mocked(api.readFileContent).mockResolvedValue({
+      content: "BLEU score abstract",
+      blocks: [{ kind: "page", number: 1, text: "BLEU score abstract", truncated: false, needs_ocr: false }],
+      sha256: "pdf-sha",
+      unit: "page",
+      offset: 0,
+      next_offset: null,
+      truncated: false,
+      warnings: [],
+    });
+    vi.mocked(api.readStorageFile).mockResolvedValue({
+      content: "# 笔记正文",
+      truncated: false,
+      mime_type: "text/markdown",
+      bytes_read: 20,
+    });
+
+    render(<FilesPanel workspaceId="workspace-1" />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "查看 P02-1040.pdf" }));
+    const frame = await screen.findByTitle("预览 P02-1040.pdf");
+    expect(frame).toHaveClass("file-pdf-frame");
+    expect(screen.queryByRole("button", { name: "读取页面文字" })).not.toBeInTheDocument();
+
+    const toolbar = screen.getByRole("group", { name: "文件导航与操作" });
+    const modeBtn = within(toolbar).getByRole("button", { name: "页面文字" });
+    expect(modeBtn).toHaveAttribute("aria-pressed", "false");
+    expect(api.readFileContent).not.toHaveBeenCalled();
+
+    fireEvent.click(modeBtn);
+    expect(await screen.findByText("BLEU score abstract")).toBeInTheDocument();
+    expect(within(toolbar).getByRole("button", { name: "查看原始页面" })).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(within(toolbar).getByRole("button", { name: "查看原始页面" }));
+    expect(screen.getByTitle("预览 P02-1040.pdf")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "我的文件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "查看 notes.md" }));
+    expect(await screen.findByText("# 笔记正文")).toBeInTheDocument();
+    expect(within(toolbar).queryByRole("button", { name: /页面文字|查看原始页面/ })).not.toBeInTheDocument();
   });
 });

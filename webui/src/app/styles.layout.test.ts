@@ -387,4 +387,16 @@ describe("sandbox titlebar layout", () => {
     expect(gridRule).toContain("grid-template-columns:repeat(2,minmax(0,1fr))");
     expect(listRule).toContain("padding-top:2px");
   });
+
+  it("lets the file reader pane stretch PDF previews to fill full height without fixed bottom whitespace", () => {
+    const paneRule = stylesheet.match(/\.file-reader-pane\s*\{([^}]*)\}/)?.[1] ?? "";
+    const pdfFrameRule = stylesheet.match(/\.file-pdf-frame\s*\{([^}]*)\}/)?.[1] ?? "";
+
+    expect(paneRule).toContain("display:flex");
+    expect(paneRule).toContain("flex-direction:column");
+    expect(paneRule).toContain("flex:1");
+    expect(pdfFrameRule).toContain("flex: 1 1 420px");
+    expect(pdfFrameRule).toContain("min-height: 0");
+    expect(pdfFrameRule).not.toContain("65vh");
+  });
 });

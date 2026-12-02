@@ -4769,7 +4769,7 @@ button { color: inherit; }
 .file-document-tabs .tool-dock-tab { max-width:190px; }.file-document-tabs .tool-dock-tab > button:first-child { flex:1; }.file-document-tabs .tool-dock-tab > button:last-child { flex:0 0 25px; }
 .file-document-tabs .tool-dock-tab svg { flex-shrink:0; }.file-document-tabs .tool-dock-tab > button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
 .files-view { display:flex; flex:1; flex-direction:column; min-height:0; min-width:0; }.files-view[hidden],.file-reader-pane[hidden] { display:none; }
-.file-reader-pane { min-width:0; min-height:0; flex:1; overflow:auto; }.file-document-workspace { min-height:0; }.file-document-workspace > .files-panel-list { max-height:130px; flex-shrink:0; }
+.file-reader-pane { display:flex; flex-direction:column; min-width:0; min-height:0; flex:1; overflow:auto; }.file-document-workspace { min-height:0; }.file-document-workspace > .files-panel-list { max-height:130px; flex-shrink:0; }
 @media (max-width:640px) { .composer-attachments { padding:10px 10px 6px; gap:8px; }.attachment-card { flex-basis:152px; }.file-document-tabs .tool-dock-tab { max-width:160px; } }
 /* --- Unread Red Badges & Floating File Toast --- */
 .unread-red-badge {
@@ -4975,8 +4975,10 @@ button { color: inherit; }
 .office-file-canvas, .office-renderer-mount { width: 100%; min-width: 0; min-height: 480px; height: 65vh; flex: 1 1 auto; overflow: hidden; background: #fff; color: #18181b; }
 .office-file-canvas[hidden] { display: none; }
 .docx-file-frame { display: block; width: 100%; min-height: 480px; height: 65vh; flex: 1 1 auto; border: 0; background: #fff; }
+.file-pdf-frame { display: block; width: 100%; min-height: 0; flex: 1 1 420px; border: 0; background: #fff; }
 .local-file-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; color: var(--muted); font-size: 11px; }
 .file-reader-mode { align-self: flex-start; margin: 6px 10px; }
+.files-panel-preview-header .file-reader-mode { align-self: center; margin: 0 0 0 auto; }
 
 .files-unified-header { flex: 0 0 auto; min-width: 0; }
 .files-unified-header .files-navigation-toolbar { flex-wrap: nowrap; min-height: 40px; gap: 8px; overflow-x: auto; }
@@ -4987,7 +4989,8 @@ button { color: inherit; }
 .file-import-toolbar { display: flex; min-width: 0; align-items: center; gap: 8px; }
 .file-import-toolbar .file-document-tabs { flex: 1 1 auto; min-width: 0; width: auto; min-height: 36px; padding: 0; border: 0; background: transparent; overflow-x: auto; }
 .file-import-toolbar .files-panel-actions { margin-left: auto; }
-.file-import-toolbar .files-panel-actions button { height: 28px; padding: 0 7px; font-size: 11px; }
+.file-import-toolbar .files-panel-actions button { height: 28px; padding: 0 7px; font-size: 11px; white-space: nowrap; }
+.file-import-toolbar .files-panel-actions button.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .tool-dock.resizing iframe, .tool-dock.resizing-panels iframe { pointer-events: none; }
 
 .files-unified-header ~ .files-view .files-panel-preview-header { display: none; }
