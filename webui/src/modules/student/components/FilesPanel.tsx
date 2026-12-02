@@ -1,9 +1,12 @@
+import { StorageNameDialog } from "./StorageNameDialog";
 import { LearningImportPanel } from "./LearningImportPanel";
 import { formatBytes, type FilesPanelPreviewRequest } from "./document-import";
 export type { FilesPanelPreviewRequest } from "./document-import";
-import { ArrowLeft, CalendarClock, Download, FileText, FileUp, FolderOpen, FolderPlus, Mail, MessageSquarePlus, Pencil, RefreshCw, RotateCcw, Send, Trash2, UserRound, X } from "lucide-react";
+import { ArrowLeft, CalendarClock, ChevronDown, Download, FileText, FileUp, FolderOpen, FolderPlus, Mail, MessageSquarePlus, Pencil, RefreshCw, RotateCcw, Send, Trash2, UserRound, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
+import { createPortal } from "react-dom";
+import * as Collapsible from "@radix-ui/react-collapsible";
 import * as Dialog from "@radix-ui/react-dialog";
 import { ToggleRow } from "@/shared/ui/ToggleRow";
 
@@ -51,12 +54,14 @@ function formatModifiedAt(value: string | null | undefined) {
 type StorageDocument = Pick<StorageFile, "id" | "name" | "size_bytes" | "mime_type">;
 
 function StorageManager({
+  toolbarContainer,
   workspaceId,
   onRefreshUsage,
   onOpenDocument,
   openMessagesRequest = 0,
   openFilesRequest = 0,
 }: {
+  toolbarContainer: HTMLDivElement | null;
   workspaceId?: string;
   onRefreshUsage: () => void;
   onOpenDocument: (item: StorageDocument, fileWorkspaceId?: string) => void;
@@ -69,7 +74,6 @@ function StorageManager({
   const [error, setError] = useState("");
   const [newFolderName, setNewFolderName] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState("");
   const [trashMode, setTrashMode] = useState(false);
   const [sendFile, setSendFile] = useState<StorageFile | null>(null);
   const [recipientIdentityId, setRecipientIdentityId] = useState("");
@@ -106,9 +110,9 @@ function StorageManager({
   const handledFilesReqRef = useRef(0);
   const currentFolder = folderPath[folderPath.length - 1] ?? null;
 
-  const refresh = useCallback(() => {
+  const refresh = useCallback((clearError = true) => {
     setLoading(true);
-    setError("");
+    if (clearError) setError("");
     const request = trashMode ? api.listStorageTrash(workspaceId) : api.listStorageFiles(workspaceId, currentFolder?.id);
     void request
       .then((response) => setItems(response.items))
@@ -210,18 +214,16 @@ function StorageManager({
     }
   }, [openFilesRequest, refresh, onRefreshUsage]);
 
-  const createFolder = () => {
-    const name = newFolderName.trim();
-    if (!name) return;
-    void api.createStorageFolder(name, workspaceId, currentFolder?.id)
-      .then(() => { setNewFolderName(""); refresh(); onRefreshUsage(); })
-      .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "无法新建文件夹"));
+  const createFolder = async (name: string) => {
+    await api.createStorageFolder(name, workspaceId, currentFolder?.id);
+    refresh(); onRefreshUsage();
   };
 
   const uploadFiles = (event: ChangeEvent<HTMLInputElement>) => {
     const incoming = Array.from(event.target.files ?? []);
     event.target.value = "";
     if (!incoming.length) return;
+    setError("");
     void (async () => {
       for (const file of incoming) {
         try {
@@ -231,7 +233,7 @@ function StorageManager({
           break;
         }
       }
-      refresh();
+      refresh(false);
       onRefreshUsage();
     })();
   };
@@ -251,15 +253,11 @@ function StorageManager({
 
   const beginRename = (item: StorageFile) => {
     setRenamingId(item.id);
-    setRenameValue(item.name);
   };
 
-  const saveRename = (item: StorageFile) => {
-    const name = renameValue.trim();
-    if (!name) return;
-    void api.renameStorageFile(item.id, name, workspaceId)
-      .then(() => { setRenamingId(null); refresh(); })
-      .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "无法重命名项目"));
+  const saveRename = async (item: StorageFile, name: string) => {
+    await api.renameStorageFile(item.id, name, workspaceId);
+    refresh();
   };
 
   useEffect(() => () => { targetsRequestRef.current += 1; }, []);
@@ -423,10 +421,10 @@ function StorageManager({
   };
 
   return <div className="storage-manager">
-    <header className="storage-manager-toolbar">
-      <div className="storage-breadcrumb" aria-label="当前文件夹路径">
+    {toolbarContainer && createPortal(<header className="storage-manager-toolbar">
+      {(trashMode || folderPath.length > 0) && <div className="storage-breadcrumb" aria-label="当前文件夹路径">
         {trashMode ? <strong><Trash2 size={14} />回收站</strong> : <><button type="button" disabled={!folderPath.length} onClick={() => { setFolderPath([]); }}><FolderOpen size={14} />我的文件</button>{folderPath.map((folder, index) => <span key={folder.id}><span>/</span><button type="button" onClick={() => { setFolderPath(folderPath.slice(0, index + 1)); }}>{folder.name}</button></span>)}</>}
-      </div>
+      </div>}
       <div className="files-panel-actions">
         {!trashMode && folderPath.length > 0 && <button type="button" onClick={() => { setFolderPath(folderPath.slice(0, -1)); }}><ArrowLeft size={14} />返回</button>}
         {!trashMode && <><button type="button" className="storage-messages-button" onClick={openMessages}><Mail size={14} /><span>消息</span>{unreadTransfers > 0 && <span className="unread-red-badge" title={`${unreadTransfers} 条未读`}>{unreadTransfers > 99 ? "99+" : unreadTransfers}</span>}</button><button type="button" onClick={() => setNewFolderName((value) => value ? "" : "新建文件夹")}><FolderPlus size={14} />新建文件夹</button><button type="button" onClick={() => inputRef.current?.click()}><FileUp size={14} />上传</button></>}
@@ -434,8 +432,9 @@ function StorageManager({
         <button type="button" aria-label="刷新文件列表" onClick={() => { refresh(); onRefreshUsage(); }}><RefreshCw size={14} /></button>
       </div>
       <input ref={inputRef} type="file" multiple onChange={uploadFiles} />
-    </header>
-    {!trashMode && newFolderName && <div className="storage-inline-form"><input autoFocus value={newFolderName} aria-label="新文件夹名称" onChange={(event) => setNewFolderName(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") createFolder(); if (event.key === "Escape") setNewFolderName(""); }} /><button type="button" onClick={createFolder}>创建</button><button type="button" onClick={() => setNewFolderName("")}>取消</button></div>}
+    </header>, toolbarContainer)}
+    {!trashMode && newFolderName && <StorageNameDialog mode="create" initialName="新建文件夹" folder location={["我的文件", ...folderPath.map(folder => folder.name)].join(" / ")} onClose={() => setNewFolderName("")} onSubmit={createFolder} />}
+    {renamingId && items.filter(item => item.id === renamingId).map(item => <StorageNameDialog key={item.id} mode="rename" initialName={item.name} folder={item.kind === "folder"} location={["我的文件", ...folderPath.map(folder => folder.name)].join(" / ")} onClose={() => setRenamingId(null)} onSubmit={name => saveRename(item, name)} />)}
     {error && <div className="files-panel-error" role="alert">{error}<button type="button" aria-label="关闭提示" onClick={() => setError("")}><X size={14} /></button></div>}
     {loading ? <div className="storage-empty">正在读取文件列表…</div> : items.length === 0 ? <div className="storage-empty"><FolderOpen size={24} /><strong>{trashMode ? "回收站为空" : "此文件夹为空"}</strong><span>{trashMode ? "删除的文件会在保留期后自动清理。" : "上传文件或新建文件夹，个人资料会和学习文档导入区分开。"}</span></div> : <div className="storage-list" role="list" aria-label={trashMode ? "回收站列表" : "个人文件列表"}>
       {items.map((item) => <div className="storage-row" key={item.id} role="listitem">
@@ -449,7 +448,7 @@ function StorageManager({
         }}>
           {item.kind === "folder" ? <FolderOpen size={17} /> : <FileText size={17} />}<span><strong>{item.name}</strong><small>{item.kind === "folder" ? "文件夹" : formatBytes(item.size_bytes)} · 修改于 {formatModifiedAt(item.updated_at ?? item.created_at)}</small></span>
         </button>
-        {trashMode ? <div className="storage-row-actions"><button type="button" aria-label={`恢复 ${item.name}`} onClick={() => restore(item)}><RotateCcw size={14} /></button><button type="button" className="danger" aria-label={`彻底删除 ${item.name}`} onClick={() => remove(item)}><Trash2 size={14} /></button></div> : renamingId === item.id ? <div className="storage-row-rename"><input autoFocus value={renameValue} aria-label={`重命名 ${item.name}`} onChange={(event) => setRenameValue(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") saveRename(item); if (event.key === "Escape") setRenamingId(null); }} /><button type="button" onClick={() => saveRename(item)}>保存</button></div> : <div className="storage-row-actions"><button type="button" aria-label={`重命名 ${item.name}`} onClick={() => beginRename(item)}><Pencil size={14} /></button>{item.kind === "file" && <><a href={storageFileDownloadUrl(item.id, workspaceId)} aria-label={`下载 ${item.name}`} download><Download size={14} /></a><button type="button" aria-label={`添加到对话 ${item.name}`} title="添加到当前对话" onClick={() => window.dispatchEvent(new CustomEvent("file-space:attach", { detail: { file: item, workspaceId } }))}><MessageSquarePlus size={14} /></button><button type="button" aria-label={`发送 ${item.name}`} onClick={() => beginSend(item)}><Send size={14} /></button></>}<button type="button" className="danger" aria-label={`删除 ${item.name}`} onClick={() => remove(item)}><Trash2 size={14} /></button></div>}
+        {trashMode ? <div className="storage-row-actions"><button type="button" aria-label={`恢复 ${item.name}`} onClick={() => restore(item)}><RotateCcw size={14} /></button><button type="button" className="danger" aria-label={`彻底删除 ${item.name}`} onClick={() => remove(item)}><Trash2 size={14} /></button></div> : <div className="storage-row-actions"><button type="button" aria-label={`重命名 ${item.name}`} onClick={() => beginRename(item)}><Pencil size={14} /></button>{item.kind === "file" && <><a href={storageFileDownloadUrl(item.id, workspaceId)} aria-label={`下载 ${item.name}`} download><Download size={14} /></a><button type="button" aria-label={`添加到对话 ${item.name}`} title="添加到当前对话" onClick={() => window.dispatchEvent(new CustomEvent("file-space:attach", { detail: { file: item, workspaceId } }))}><MessageSquarePlus size={14} /></button><button type="button" aria-label={`发送 ${item.name}`} onClick={() => beginSend(item)}><Send size={14} /></button></>}<button type="button" className="danger" aria-label={`删除 ${item.name}`} onClick={() => remove(item)}><Trash2 size={14} /></button></div>}
       </div>)}
     </div>}
     {messagesOpen && <section className="file-transfer-messages" aria-label="文件消息">
@@ -620,6 +619,8 @@ function ScopedFilesPanel({
   const [previousPreviewRequest, setPreviousPreviewRequest] = useState(previewRequest);
   const handledMessagesReqRef = useRef(0);
   const handledFilesReqRef = useRef(0);
+  const [importToolbar, setImportToolbar] = useState<HTMLDivElement | null>(null);
+  const [toolbarContainer, setToolbarContainer] = useState<HTMLDivElement | null>(null);
   const [usage, setUsage] = useState<StorageUsage | null>(null);
   const [usageError, setUsageError] = useState("");
 
@@ -658,6 +659,10 @@ function ScopedFilesPanel({
   }, []);
 
   const openStorageDocument = useCallback((item: StorageDocument, fileWorkspaceId = workspaceId) => {
+    if (/\.excalidraw$/i.test(item.name)) {
+      window.dispatchEvent(new CustomEvent("file-space:open-whiteboard", { detail: {userId, workspaceId:fileWorkspaceId, file:{...item,kind:"file"}} }));
+      return;
+    }
     setStoragePreviewRequest({
       id: item.id,
       name: item.name,
@@ -668,19 +673,31 @@ function ScopedFilesPanel({
       workspaceId: fileWorkspaceId,
     });
     setTab("import");
-  }, [workspaceId]);
+  }, [userId, workspaceId]);
 
+  const capacityStates = [usage?.core.state, usage?.files.state];
+  const capacityState = capacityStates.includes("full") ? "full" : capacityStates.includes("critical") ? "critical" : capacityStates.includes("warning") ? "warning" : "normal";
+  const capacityMessage = capacityState === "full" ? "空间已满" : capacityState === "critical" ? "空间即将用尽" : "空间接近上限";
   return <section className="files-panel files-manager-shell" aria-label="文件工具">
-    <div className="storage-summary">
-      <div className="storage-summary-heading"><div><FolderOpen size={17} /><strong>文件空间</strong><small>{usage ? `${usage.role} · ${usage.files_count}/${usage.max_items} 个文件` : "正在读取空间用量…"}</small></div><button type="button" aria-label="刷新空间用量" onClick={refreshUsage}><RefreshCw size={14} /></button></div>
-      {usage ? <><StorageMeter label="通用空间" bucket={usage.core} /><StorageMeter label="个人文件" bucket={usage.files} /></> : usageError ? <div className="storage-summary-error">{usageError}</div> : <div className="storage-meter-skeleton" />}
-    </div>
-    <div className="files-panel-tabs" role="tablist" aria-label="文件页面">
-      <button type="button" role="tab" aria-selected={tab === "manager"} onClick={() => setTab("manager")}>我的文件</button>
-      <button type="button" role="tab" aria-selected={tab === "import"} onClick={() => { setStoragePreviewRequest(null); setTab("import"); }}>学习文档导入</button>
-    </div>
-    <div className="files-view" hidden={tab !== "manager"}><StorageManager workspaceId={workspaceId} onRefreshUsage={refreshUsage} onOpenDocument={openStorageDocument} openMessagesRequest={openMessagesRequest} openFilesRequest={openFilesRequest} /></div>
-    <div className="files-view" hidden={tab !== "import"}><LearningImportPanel userId={userId ?? null} workspaceId={workspaceId ?? "default"} previewRequest={storagePreviewRequest ?? previewRequest ?? null} /></div>
+    <Collapsible.Root className="files-unified-header">
+      <div className="files-navigation-toolbar" role="group" aria-label="文件导航与操作">
+        <Collapsible.Trigger className="storage-summary-trigger" aria-label="文件空间" title="查看空间用量"><FolderOpen size={16} /><ChevronDown size={13} /><span>文件空间</span>{capacityState !== "normal" && <span className="storage-capacity-notice" role="status" aria-label="空间容量提醒" data-state={capacityState}>{capacityMessage}</span>}</Collapsible.Trigger>
+        <div className="files-panel-tabs" role="tablist" aria-label="文件页面">
+          <button type="button" role="tab" aria-selected={tab === "manager"} onClick={() => setTab("manager")}>我的文件</button>
+          <button type="button" role="tab" aria-selected={tab === "import"} onClick={() => { setStoragePreviewRequest(null); setTab("import"); }}>学习文档导入</button>
+        </div>
+        <div className="files-toolbar-manager" ref={setToolbarContainer} hidden={tab !== "manager"} />
+        <div className="files-toolbar-import" ref={setImportToolbar} hidden={tab !== "import"} />
+      </div>
+      <Collapsible.Content className="storage-summary storage-summary-details">
+        <small>{usage ? `${usage.role} · ${usage.files_count}/${usage.max_items} 个文件` : "正在读取空间用量…"}</small>
+        {capacityState !== "normal" && <p className="storage-capacity-detail">{capacityMessage}，请清理文件或联系管理员调整容量。</p>}
+        {usage && <><StorageMeter label="通用空间" bucket={usage.core} /><StorageMeter label="个人文件" bucket={usage.files} /></>}
+        {usageError && <div className="storage-summary-error" role="alert">{usageError}</div>}
+      </Collapsible.Content>
+    </Collapsible.Root>
+    <div className="files-view" hidden={tab !== "manager"}><StorageManager toolbarContainer={toolbarContainer} workspaceId={workspaceId} onRefreshUsage={refreshUsage} onOpenDocument={openStorageDocument} openMessagesRequest={openMessagesRequest} openFilesRequest={openFilesRequest} /></div>
+    <div className="files-view" hidden={tab !== "import"}><LearningImportPanel toolbarContainer={importToolbar} userId={userId ?? null} workspaceId={workspaceId ?? "default"} previewRequest={storagePreviewRequest ?? previewRequest ?? null} /></div>
   </section>;
 }
 

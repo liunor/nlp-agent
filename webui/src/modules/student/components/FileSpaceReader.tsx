@@ -1,17 +1,22 @@
 import { useEffect, useState } from "react";
+import { OfficeFilePreview, ImageFilePreview } from "./VisualFilePreview";
+import { visualFileKind } from "./document-import";
 import { api, type FileContent } from "@/platform/http/api";
 
-export function FileSpaceReader({ fileId, name, workspaceId }: { fileId: string; name: string; workspaceId?: string }) {
+type ReaderProps = { fileId: string; name: string; workspaceId?: string };
+export function FileSpaceReader(props: ReaderProps) {
+  return <ScopedFileSpaceReader key={`${props.workspaceId}:${props.fileId}:${props.name}`} {...props} />;
+}
+function ScopedFileSpaceReader({ fileId, name, workspaceId }: ReaderProps) {
   const [result, setResult] = useState<FileContent | null>(null);
   const [offset, setOffset] = useState(0);
   const [charOffset, setCharOffset] = useState(0);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
-  const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
-  const extension = name.toLowerCase().split(".").pop();
-  const isPdf = extension === "pdf";
-  const isImage = ["png", "jpg", "jpeg", "webp"].includes(extension ?? "");
-  const [showText, setShowText] = useState(!isPdf && !isImage);
+  const kind = visualFileKind(name);
+  const isPdf = kind === "pdf";
+  const office = kind === "docx" || kind === "xlsx";
+  const [showText, setShowText] = useState(!kind);
   const query = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
   const base = `/api/v1/storage/files/${encodeURIComponent(fileId)}`;
   const previewUrl = `${base}/view${query}`;
@@ -34,12 +39,8 @@ export function FileSpaceReader({ fileId, name, workspaceId }: { fileId: string;
   return <section className="files-panel-preview" aria-label={`阅读 ${name}`}>
     <header className="files-panel-preview-header"><strong>{name}</strong><a href={`${base}/download${query}`} download>下载</a></header>
     {isPdf && !showText && <iframe title={`预览 ${name}`} src={previewUrl} style={{ width: "100%", height: "65vh", border: 0 }} />}
-    {isImage && !showText && (failedImageUrl === previewUrl
-      ? <div className="files-panel-preview-body">
-          <p role="alert">图片预览失败。请重试，或下载原件查看。</p>
-          <button type="button" onClick={() => setFailedImageUrl(null)}>重试预览</button>
-        </div>
-      : <img key={previewUrl} src={previewUrl} alt={name} onError={() => setFailedImageUrl(previewUrl)} style={{ maxWidth: "100%" }} />)}
+    {kind === "image" && !showText && <ImageFilePreview key={previewUrl} src={previewUrl} name={name} />}
+    {office && !showText && <OfficeFilePreview source={`${base}/download${query}`} name={name} kind={kind} />}
     {isPdf && <button type="button" onClick={() => setShowText(value => !value)}>{showText ? "查看原始页面" : "读取页面文字"}</button>}
     {loading && <p role="status">正在读取……</p>}
     {error && <p role="alert">{error}<button type="button" onClick={() => { setError(""); setResult(null); setRetry(value => value + 1); }}>读取当前版本</button></p>}

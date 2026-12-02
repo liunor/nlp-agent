@@ -13,11 +13,27 @@ it("reads document blocks with locations and continues with the same version", a
     content: "结论", blocks: [{ kind: "paragraph", number: 2, text: "结论", truncated: false, needs_ocr: false }],
     sha256: "abc", unit: "block", offset: 1, next_offset: null, truncated: false, warnings: [],
   });
-  render(<FileSpaceReader fileId="f" name="报告.docx" workspaceId="w" />);
+  render(<FileSpaceReader fileId="f" name="报告.txt" workspaceId="w" />);
   expect(await screen.findByText("标题")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "继续读取" }));
   expect(await screen.findByText("结论")).toBeInTheDocument();
   await waitFor(() => expect(api.readFileContent).toHaveBeenLastCalledWith("f", "w", 1, "abc", 0));
+});
+
+it.each(["报告.docx", "成绩.xlsx"])("opens %s as an Office preview instead of extracted text", async (name) => {
+  vi.mocked(api.readFileContent).mockClear();
+  render(<FileSpaceReader fileId="office" name={name} workspaceId="w" />);
+  expect(screen.getByRole("region", { name: `文档预览 ${name}` })).toBeInTheDocument();
+  expect(api.readFileContent).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: "读取文档文字" })).not.toBeInTheDocument();
+});
+
+it.each(["照片.jpg", "截图.png"])("provides image zoom controls for %s", (name) => {
+  render(<FileSpaceReader fileId="picture" name={name} workspaceId="w" />);
+  expect(screen.getByRole("img", { name })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "放大图片" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "缩小图片" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "重置图片" })).toBeInTheDocument();
 });
 
 it("shows a failed image preview with download and retry actions", () => {

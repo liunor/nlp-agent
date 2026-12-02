@@ -287,7 +287,7 @@ describe("student stream rendering", () => {
     expect(screen.queryByRole("button", { name: "还原工具面板" })).not.toBeInTheDocument();
     const panelSeparator = screen.getByRole("separator", { name: "调整代码沙箱与知识教材面板宽度" });
     fireEvent.pointerDown(panelSeparator, { clientX: 500 });
-    fireEvent.pointerMove(window, { clientX: 560 });
+    fireEvent.pointerMove(window, { clientX: 560, buttons: 1 });
     fireEvent.pointerUp(window);
     expect(Number(panelSeparator.getAttribute("aria-valuenow"))).toBeGreaterThan(50);
 
@@ -613,7 +613,7 @@ describe("student stream rendering", () => {
     const maxWidth = Number(separator.getAttribute("aria-valuemax"));
     expect(maxWidth).toBe(window.innerWidth - 320);
     fireEvent.pointerDown(separator, { clientX: 480 });
-    fireEvent.pointerMove(window, { clientX: 180 });
+    fireEvent.pointerMove(window, { clientX: 180, buttons: 1 });
     fireEvent.pointerUp(window);
     expect(Number(separator.getAttribute("aria-valuenow"))).toBe(maxWidth);
 

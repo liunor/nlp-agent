@@ -28,7 +28,7 @@ const SUPPORTED_EXTENSIONS = new Set([
   "dockerfile",
   "makefile",
 ]);
-export const ACCEPT_ATTRIBUTE = Array.from(SUPPORTED_EXTENSIONS, (extension) => "." + extension).join(",") + ",.pdf,.docx";
+export const ACCEPT_ATTRIBUTE = Array.from(SUPPORTED_EXTENSIONS, (extension) => "." + extension).join(",") + ",.pdf,.docx,.xlsx,.png,.jpg,.jpeg,.webp";
 
 export interface FilesPanelPreviewRequest {
   id: string;
@@ -88,4 +88,11 @@ export function previewFile(file: File, text: string): ImportedFile {
     content: text.slice(0, MAX_PREVIEW_CHARS),
     truncated: file.size > MAX_PREVIEW_BYTES || text.length > MAX_PREVIEW_CHARS,
   };
+}
+
+export function visualFileKind(name: string, mediaType = ""): "docx" | "xlsx" | "image" | "pdf" | null {
+  const extension = extensionOf(name);
+  if (extension === "docx" || extension === "xlsx" || extension === "pdf") return extension;
+  if (["png", "jpg", "jpeg", "webp"].includes(extension) || /^image\/(png|jpeg|webp)$/.test(mediaType)) return "image";
+  return null;
 }

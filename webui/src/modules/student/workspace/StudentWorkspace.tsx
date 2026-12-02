@@ -1,3 +1,5 @@
+import { createUuid } from "@/shared/utils/uuid";
+import type { WhiteboardOpenFileRequest } from "@/modules/student/components/whiteboard/WhiteboardFileActions";
 import { SHOW_STUDENT_SCHOOL_BRANDING } from "@/shared/branding";
 import {
   Maximize2,
@@ -104,6 +106,7 @@ export function StudentWorkspace({
   const [filesPreviewUserId, setFilesPreviewUserId] = useState<string | null>(
     workspace.authSession?.user_id ?? null,
   );
+  const [whiteboardFileRequest,setWhiteboardFileRequest] = useState<WhiteboardOpenFileRequest | null>(null);
   const [whiteboardPresentRequest, setWhiteboardPresentRequest] = useState<{
     requestId: string;
     assetId: string;
@@ -308,6 +311,16 @@ export function StudentWorkspace({
     },
     [openTool],
   );
+  useEffect(() => {
+    const openFile = (event: Event) => {
+      const detail=(event as CustomEvent<Omit<WhiteboardOpenFileRequest,"requestId">>).detail;
+      if (!detail || detail.userId !== (workspace.authSession?.user_id ?? null)) return;
+      setWhiteboardFileRequest({...detail,originWorkspaceId:workspace.workspaceId,requestId:createUuid()});
+      openTool("whiteboard");
+    };
+    window.addEventListener("file-space:open-whiteboard",openFile);
+    return () => window.removeEventListener("file-space:open-whiteboard",openFile);
+  },[openTool,workspace.authSession?.user_id,workspace.workspaceId]);
   const askNovaFromBook = useCallback(
     (prompt: string, context: KnowledgeBookContext) => {
       setToolDockExpanded(false);
@@ -745,6 +758,10 @@ export function StudentWorkspace({
             }
           >
             <WhiteboardPanel
+              onFileSceneLoaded={() => setWhiteboardPresentRequest(null)}
+              onFileRequestConsumed={requestId => setWhiteboardFileRequest(current => current?.requestId === requestId ? null : current)}
+              openFileRequest={whiteboardFileRequest?.userId === workspace.authSession?.user_id && whiteboardFileRequest?.originWorkspaceId === workspace.workspaceId ? whiteboardFileRequest : null}
+              workspaceId={workspace.workspaceId}
               userId={workspace.authSession?.user_id ?? null}
               canManageLibrary={
                 workspace.authSession?.roles?.some(

@@ -21,7 +21,7 @@ const tools: Array<{
   icon: typeof FileText;
   description: string;
 }> = [
-  { id: "files", label: "文件", buttonLabel: "打开文件工具", icon: FileText, description: "导入并预览 Markdown、TXT 与代码文档。" },
+  { id: "files", label: "文件", buttonLabel: "打开文件工具", icon: FileText, description: "管理文件，预览 Word、Excel、PDF、图片与代码文档。" },
   { id: "learning", label: "学习记录", buttonLabel: "打开学习记录工具", icon: BookOpenCheck, description: "查看本次对话的学习目标、概念与进度。" },
   { id: "book", label: "知识教材", buttonLabel: "打开知识教材工具", icon: BookOpenText, description: "阅读教师发布的知识点教材与实操内容。" },
   { id: "sandbox", label: "代码沙箱", buttonLabel: "打开代码沙箱工具", icon: Code2, description: "为当前登录用户准备独立的代码运行环境。" },
@@ -602,6 +602,7 @@ export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, 
     const handlePointerMove = (event: globalThis.PointerEvent) => {
       const start = resizeStart.current;
       if (!start) return;
+      if (event.buttons === 0) { stopResizing(); return; }
       const nextWidth = Math.min(maxWidth, Math.max(MIN_DOCK_WIDTH, start.width - (event.clientX - start.pointerX)));
       setWidth(nextWidth);
     };
@@ -610,10 +611,14 @@ export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, 
       setResizing(false);
     };
     window.addEventListener("pointermove", handlePointerMove);
-    window.addEventListener("pointerup", stopResizing, { once: true });
+    window.addEventListener("pointerup", stopResizing);
+    window.addEventListener("pointercancel", stopResizing);
+    window.addEventListener("blur", stopResizing);
     return () => {
       window.removeEventListener("pointermove", handlePointerMove);
       window.removeEventListener("pointerup", stopResizing);
+      window.removeEventListener("pointercancel", stopResizing);
+      window.removeEventListener("blur", stopResizing);
     };
   }, [maxWidth, resizing]);
 
@@ -622,6 +627,7 @@ export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, 
     const handlePanelPointerMove = (event: globalThis.PointerEvent) => {
       const start = panelResizeStart.current;
       if (!start) return;
+      if (event.buttons === 0) { stopPanelResizing(); return; }
       setPanelWidths(resizeToolPanelWidths(start.widths, start.index, event.clientX - start.pointerX, start.containerWidth));
     };
     const stopPanelResizing = () => {
@@ -629,10 +635,14 @@ export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, 
       setPanelResizing(false);
     };
     window.addEventListener("pointermove", handlePanelPointerMove);
-    window.addEventListener("pointerup", stopPanelResizing, { once: true });
+    window.addEventListener("pointerup", stopPanelResizing);
+    window.addEventListener("pointercancel", stopPanelResizing);
+    window.addEventListener("blur", stopPanelResizing);
     return () => {
       window.removeEventListener("pointermove", handlePanelPointerMove);
       window.removeEventListener("pointerup", stopPanelResizing);
+      window.removeEventListener("pointercancel", stopPanelResizing);
+      window.removeEventListener("blur", stopPanelResizing);
     };
   }, [panelResizing]);
 
@@ -677,11 +687,15 @@ export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, 
     clearTabDrag();
   };
   const beginResize = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
     event.preventDefault();
     resizeStart.current = { pointerX: event.clientX, width };
     setResizing(true);
   };
   const beginPanelResize = (index: number, event: PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
     event.preventDefault();
     const containerWidth = panelStripRef.current?.getBoundingClientRect().width ?? 0;
     const currentWidths = panelWidths.length === openTools.length ? panelWidths : equalToolPanelWidths(openTools.length);
@@ -711,7 +725,7 @@ export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, 
 
   return <aside className={["tool-dock", open && "open", expanded && "expanded", resizing && "resizing", panelResizing && "resizing-panels"].filter(Boolean).join(" ")} aria-label="工具侧栏" style={dockStyle}>
     <div className="tool-dock-surface" hidden={!open} aria-hidden={!open}>
-      {!expanded && <div className="tool-dock-resize-handle" role="separator" aria-label="调整工具侧栏宽度" aria-orientation="vertical" aria-valuemin={MIN_DOCK_WIDTH} aria-valuemax={maxWidth} aria-valuenow={Math.round(width)} tabIndex={0} onPointerDown={beginResize} onKeyDown={resizeWithKeyboard} />}
+      {!expanded && <div className="tool-dock-resize-handle" role="separator" aria-label="调整工具侧栏宽度" aria-orientation="vertical" aria-valuemin={MIN_DOCK_WIDTH} aria-valuemax={maxWidth} aria-valuenow={Math.round(width)} tabIndex={0} onLostPointerCapture={() => { resizeStart.current = null; setResizing(false); }} onPointerDown={beginResize} onKeyDown={resizeWithKeyboard} />}
       {openTools.length > 0 && <header ref={tabsHeaderRef} className="tool-dock-tabs" role="tablist" aria-label="已打开的工具">
         <div ref={tabStripRef} className="tool-dock-tab-strip">
           {openTools.map((tool, index) => {
@@ -751,7 +765,7 @@ export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, 
             <div className="tool-dock-panel" data-active={tool === activeTool ? "true" : "false"}>
               {tool === "files" ? <FilesPanel key={filesUserId + ":" + filesWorkspaceId} userId={filesUserId} workspaceId={filesWorkspaceId} previewRequest={filesPreview} openMessagesRequest={filesOpenMessagesRequest} openFilesRequest={filesOpenFilesRequest} /> : tool === "learning" ? learningPanel : tool === "book" ? knowledgeBookPanel : tool === "whiteboard" ? whiteboardPanel : <SandboxPhaseZeroPanel onExplainCode={onExplainCode} sourceRequest={sandboxSource} executionDisabled={sandboxExecutionDisabled} />}
             </div>
-            {index < openTools.length - 1 && <div className="tool-dock-panel-resizer" role="separator" aria-label={`调整${item.label}与${tools.find((candidate) => candidate.id === openTools[index + 1])?.label ?? "下个页面"}面板宽度`} aria-orientation="vertical" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(panelShare)} tabIndex={0} onPointerDown={(event) => beginPanelResize(index, event)} onKeyDown={(event) => resizePanelWithKeyboard(index, event)}><i /></div>}
+            {index < openTools.length - 1 && <div className="tool-dock-panel-resizer" role="separator" aria-label={`调整${item.label}与${tools.find((candidate) => candidate.id === openTools[index + 1])?.label ?? "下个页面"}面板宽度`} aria-orientation="vertical" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(panelShare)} tabIndex={0} onLostPointerCapture={() => { panelResizeStart.current = null; setPanelResizing(false); }} onPointerDown={(event) => beginPanelResize(index, event)} onKeyDown={(event) => resizePanelWithKeyboard(index, event)}><i /></div>}
           </Fragment>;
         })}
       </div>}

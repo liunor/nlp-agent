@@ -1719,13 +1719,29 @@ button { color: inherit; }
 
 /* Account storage summary and the standalone file-manager view. */
 .files-manager-shell { min-width: 0; }
-.storage-summary { flex: 0 0 auto; padding: 10px 12px 8px; border-bottom: 1px solid var(--border); background: var(--soft-bg); }
-.storage-summary-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.storage-summary { flex: 0 0 auto; padding: 5px 10px; border-bottom: 1px solid var(--border); background: var(--soft-bg); }
+.storage-summary-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .storage-summary-heading > div { display: flex; min-width: 0; align-items: center; gap: 7px; }
 .storage-summary-heading strong { color: var(--fg); font-size: 13px; font-weight: 650; }
 .storage-summary-heading small { overflow: hidden; color: var(--muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .storage-summary-heading button, .storage-row-actions button, .storage-row-actions a { display: grid; width: 25px; height: 25px; place-items: center; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--muted); cursor: pointer; text-decoration: none; }
 .storage-summary-heading button:hover, .storage-row-actions button:hover, .storage-row-actions a:hover { background: var(--muted-bg); color: var(--accent); }
+.storage-summary-heading .storage-summary-trigger { display: inline-flex; flex: 0 0 auto; width: auto; height: 28px; align-items: center; gap: 6px; padding: 0 2px; border: 0; background: transparent; color: var(--fg); }
+.storage-summary-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.storage-summary-chevron { transition: transform 150ms ease; }
+.storage-summary-trigger[data-state="open"] .storage-summary-chevron { transform: rotate(180deg); }
+.storage-summary-details { padding-bottom: 4px; }
+.files-navigation-toolbar { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 8px; padding: 0 10px; border-bottom: 1px solid var(--border); background: var(--bg); }
+.files-navigation-toolbar .files-panel-tabs { padding: 0; border-bottom: 0; }
+.files-navigation-toolbar .files-panel-tabs button { min-height: 40px; white-space: nowrap; }
+.files-toolbar-manager { min-width: 0; margin-left: auto; }
+.files-toolbar-manager[hidden] { display: none; }
+.files-toolbar-manager .storage-manager-toolbar { min-height: 40px; flex-wrap: wrap; justify-content: flex-end; gap: 4px 8px; padding: 4px 0; border-bottom: 0; }
+.files-toolbar-manager .files-panel-actions { flex-wrap: wrap; justify-content: flex-end; }
+.files-toolbar-manager .storage-breadcrumb { flex-wrap: wrap; }
+@media (prefers-reduced-motion: reduce) {
+  .storage-summary-chevron { transition: none; }
+}
 .storage-meter { display: grid; gap: 4px; margin-top: 7px; }
 .storage-meter-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 10px; }
 .storage-meter-label strong { color: var(--fg); font-size: 11px; font-weight: 600; }
@@ -4947,3 +4963,73 @@ button { color: inherit; }
   background: color-mix(in srgb, var(--teacher-soft, #f3f0ff) 65%, transparent);
   box-shadow: inset 3px 0 0 var(--teacher-accent, #6758c9);
 }
+
+/* Shared visual readers for storage files, textbook attachments and local imports. */
+.image-file-preview, .office-file-preview { display: flex; min-width: 0; min-height: 0; flex: 1 1 auto; flex-direction: column; }
+.visual-preview-tools { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+.visual-preview-tools button, .local-file-notice button, .file-reader-mode { display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); cursor: pointer; font-size: 12px; }
+.visual-preview-tools span { color: var(--muted); font-size: 11px; }
+.image-file-preview .image-file-viewport { width: 100%; min-height: 240px; height: 55vh; flex: 1 1 auto; background: var(--soft-bg); }
+.image-file-content { display: flex; width: 100%; min-height: 100%; align-items: center; justify-content: center; }
+.image-file-content img { display: block; max-width: 100%; max-height: 60vh; object-fit: contain; }
+.office-file-canvas, .office-renderer-mount { width: 100%; min-width: 0; min-height: 480px; height: 65vh; flex: 1 1 auto; overflow: hidden; background: #fff; color: #18181b; }
+.office-file-canvas[hidden] { display: none; }
+.docx-file-frame { display: block; width: 100%; min-height: 480px; height: 65vh; flex: 1 1 auto; border: 0; background: #fff; }
+.local-file-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; color: var(--muted); font-size: 11px; }
+.file-reader-mode { align-self: flex-start; margin: 6px 10px; }
+
+.files-unified-header { flex: 0 0 auto; min-width: 0; }
+.files-unified-header .files-navigation-toolbar { flex-wrap: nowrap; min-height: 40px; gap: 8px; overflow-x: auto; }
+.files-unified-header .storage-summary-trigger { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; padding: 5px 0; border: 0; background: transparent; color: var(--fg); font-size: 12px; cursor: pointer; white-space: nowrap; }
+.files-unified-header .files-toolbar-manager { flex: 1 0 auto; }
+.files-toolbar-import { flex: 1 1 auto; min-width: 150px; }
+.files-toolbar-import[hidden] { display: none; }
+.file-import-toolbar { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.file-import-toolbar .file-document-tabs { flex: 1 1 auto; min-width: 0; width: auto; min-height: 36px; padding: 0; border: 0; background: transparent; overflow-x: auto; }
+.file-import-toolbar .files-panel-actions { margin-left: auto; }
+.file-import-toolbar .files-panel-actions button { height: 28px; padding: 0 7px; font-size: 11px; }
+.tool-dock.resizing iframe, .tool-dock.resizing-panels iframe { pointer-events: none; }
+
+.files-unified-header ~ .files-view .files-panel-preview-header { display: none; }
+.file-import-toolbar .files-panel-actions a { flex: 0 0 auto; color: var(--accent); font-size: 12px; text-decoration: none; }
+
+.storage-capacity-notice { padding: 2px 5px; border-radius: 4px; background: #fff4d6; color: #854d0e; font-size: 11px; }
+.storage-capacity-notice[data-state="critical"], .storage-capacity-notice[data-state="full"] { background: #fee2e2; color: #991b1b; }
+.storage-capacity-detail { margin: 5px 0; color: var(--danger); font-size: 12px; }
+
+.whiteboard-file-actions { display:flex; flex:0 0 auto; flex-wrap:wrap; align-items:center; gap:8px; padding:5px 10px; border-bottom:1px solid var(--border); font-size:12px; }
+.whiteboard-file-actions button { padding:4px 8px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--fg); cursor:pointer; }
+
+.whiteboard-shell { flex-direction: column; }
+.whiteboard-shell > .whiteboard-panel { height: auto; }
+
+.whiteboard-destination-dialog { width:min(520px,calc(100vw - 32px)); padding:24px; border:1px solid var(--border); border-radius:14px; background:var(--bg); color:var(--fg); box-shadow:0 16px 60px #0003; }
+.whiteboard-destination-dialog header { display:flex; align-items:center; justify-content:space-between; }
+.whiteboard-destination-dialog h2 { margin:0; font-size:18px; }
+.whiteboard-destination-dialog header button { border:0; background:transparent; color:var(--muted); cursor:pointer; }
+.whiteboard-destination-dialog p { font-size:13px; color:var(--muted); margin:10px 0 18px; }
+.whiteboard-destination-options { display:flex; flex-wrap:wrap; gap:12px; }
+.whiteboard-destination-options button { display:flex; flex:1 1 180px; flex-direction:column; align-items:flex-start; gap:10px; padding:18px; border:1px solid var(--border); border-radius:10px; background:var(--soft-bg); color:var(--fg); text-align:left; cursor:pointer; }
+.whiteboard-destination-options button:hover { border-color:var(--accent); background:var(--accent-soft); }
+.whiteboard-destination-options svg { color:var(--accent); }
+.whiteboard-destination-options span { font-size:12px; color:var(--muted); }
+.whiteboard-file-feedback { position:absolute; z-index:5; bottom:54px; left:16px; right:16px; display:flex; justify-content:space-between; padding:8px 12px; border:1px solid var(--border); border-radius:8px; background:var(--bg); font-size:12px; }
+
+.storage-name-dialog { width:min(440px,calc(100vw - 32px)); padding:24px; gap:22px; }
+.storage-name-dialog header { display:flex; align-items:flex-start; gap:12px; }
+.storage-name-icon { display:grid; flex:0 0 44px; height:44px; place-items:center; border-radius:12px; background:var(--accent-soft); color:var(--accent); }
+.storage-name-dialog header > div { flex:1; min-width:0; }
+.storage-name-dialog h2 { margin:1px 0 5px; font-size:17px; font-weight:650; }
+.storage-name-dialog header p { margin:0; color:var(--muted); font-size:12px; line-height:1.6; }
+.storage-name-dialog header button { display:grid; place-items:center; width:26px; height:26px; padding:0; border:0; background:transparent; color:var(--muted); cursor:pointer; }
+.storage-name-dialog form { display:flex; flex-direction:column; gap:8px; }
+.storage-name-location { margin:0 0 7px; padding:8px 10px; border-radius:6px; background:var(--soft-bg); color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.storage-name-dialog label { font-size:13px; font-weight:550; }
+.storage-name-dialog input { width:100%; height:40px; padding:0 11px; border:1px solid var(--border); border-radius:8px; background:var(--bg); color:var(--fg); font-size:14px; outline:none; }
+.storage-name-dialog input:focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
+.storage-name-hint { margin:0; min-height:32px; color:var(--muted); font-size:11px; line-height:1.6; }
+.storage-name-hint[role="alert"] { color:var(--danger); }
+.storage-name-dialog footer { display:flex; justify-content:flex-end; gap:8px; padding-top:8px; }
+.storage-name-dialog footer button { display:inline-flex; align-items:center; justify-content:center; gap:5px; height:34px; padding:0 14px; border:1px solid var(--border); border-radius:7px; background:var(--bg); color:var(--fg); cursor:pointer; font-size:12px; }
+.storage-name-dialog footer .storage-name-confirm { background:var(--accent); color:white; border-color:var(--accent); }
+.storage-name-dialog button:disabled { opacity:.5; cursor:default; }

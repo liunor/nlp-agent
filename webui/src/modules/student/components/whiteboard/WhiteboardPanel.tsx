@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { WhiteboardFileActions, type WhiteboardOpenFileRequest } from "./WhiteboardFileActions";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ExcalidrawAdapter, type ExcalidrawSceneChange, type WhiteboardLibraryLoadError } from "./ExcalidrawAdapter";
 import {
@@ -14,28 +15,37 @@ const LOCAL_SAVE_DEBOUNCE_MS = 250;
 export interface WhiteboardPanelProps {
   userId: string | null;
   canManageLibrary?: boolean;
+  allowLocalFiles?: boolean;
+  workspaceId?: string;
+  onFileSceneLoaded?: () => void;
+  onFileRequestConsumed?: (requestId:string) => void;
+  openFileRequest?: WhiteboardOpenFileRequest | null;
   presentRequest?: { requestId: string; assetId: string; elements: unknown[]; name: string } | null;
   /** Exposes the structured scene to page-level business actions. */
   onSceneChange?: (scene: StoredWhiteboardScene) => void;
 }
 
 /**
- * The whiteboard deliberately owns no business state. It only adapts the
- * embedded Excalidraw scene to per-user browser storage.
+ * File-space actions are available to every authenticated role. Browser scene
+ * persistence and native file actions are reserved for local editing roles.
  */
-export function WhiteboardPanel({ userId, canManageLibrary = false, presentRequest, onSceneChange }: WhiteboardPanelProps) {
+export function WhiteboardPanel({ userId, canManageLibrary = false, allowLocalFiles = canManageLibrary, workspaceId, openFileRequest, onFileRequestConsumed, onFileSceneLoaded, presentRequest, onSceneChange }: WhiteboardPanelProps) {
   if (!userId) {
     return <div className="whiteboard-shell whiteboard-auth-required" role="status">请登录后使用白板。</div>;
   }
 
-  return <AuthenticatedWhiteboardPanel key={userId} userId={userId} canManageLibrary={canManageLibrary} presentRequest={presentRequest} onSceneChange={onSceneChange} />;
+  return <AuthenticatedWhiteboardPanel key={`${userId}:${workspaceId}`} userId={userId} workspaceId={workspaceId} openFileRequest={openFileRequest} onFileRequestConsumed={onFileRequestConsumed} onFileSceneLoaded={onFileSceneLoaded} allowLocalFiles={allowLocalFiles} canManageLibrary={canManageLibrary} presentRequest={presentRequest} onSceneChange={onSceneChange} />;
 }
 
-function AuthenticatedWhiteboardPanel({ userId, canManageLibrary = false, presentRequest, onSceneChange }: WhiteboardPanelProps & { userId: string }) {
-  const initialScene = useMemo<StoredWhiteboardScene | null>(() => {
-    const scene = userId ? readWhiteboardScene(userId) : null;
+function AuthenticatedWhiteboardPanel({ userId, canManageLibrary = false, allowLocalFiles = canManageLibrary, workspaceId, openFileRequest, onFileRequestConsumed, onFileSceneLoaded, presentRequest, onSceneChange }: WhiteboardPanelProps & { userId: string }) {
+  const [fileRequest, setFileRequest] = useState<{id:number;mode:"save"|"load"}|null>(null);
+  const requestFile = (mode:"save"|"load") => setFileRequest(current => ({id:(current?.id??0)+1,mode}));
+  const [ignoredPresentationId,setIgnoredPresentationId] = useState<string|null>(null);
+  const [loadedVersion, setLoadedVersion] = useState(0);
+  const [initialScene, setInitialScene] = useState<StoredWhiteboardScene | null>(() => {
+    const scene = allowLocalFiles ? readWhiteboardScene(userId) : null;
     return scene ? sanitizeWhiteboardScene(scene) : null;
-  }, [userId]);
+  });
   const latestScene = useRef<StoredWhiteboardScene | null>(initialScene);
   const saveTimer = useRef<number | null>(null);
   const [saveErrorUserId, setSaveErrorUserId] = useState<string | null>(null);
@@ -52,10 +62,10 @@ function AuthenticatedWhiteboardPanel({ userId, canManageLibrary = false, presen
   }, [initialScene, onSceneChange]);
 
   const persistLatestScene = useCallback((notify: boolean) => {
-    if (!userId || !latestScene.current) return;
+    if (!allowLocalFiles || !userId || !latestScene.current) return;
     const persisted = writeWhiteboardScene(userId, latestScene.current);
     if (notify) setSaveErrorUserId(persisted ? null : userId);
-  }, [userId]);
+  }, [allowLocalFiles, userId]);
 
   useEffect(() => {
     const flushLatestScene = () => {
@@ -83,21 +93,30 @@ function AuthenticatedWhiteboardPanel({ userId, canManageLibrary = false, presen
     const serializedScene = serializeWhiteboardScene(scene.elements, scene.appState, scene.files);
     latestScene.current = serializedScene;
     onSceneChange?.(serializedScene);
-    if (!userId) return;
+    if (!allowLocalFiles || !userId) return;
     if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
       saveTimer.current = null;
       persistLatestScene(true);
     }, LOCAL_SAVE_DEBOUNCE_MS);
-  }, [onSceneChange, persistLatestScene, userId]);
+  }, [allowLocalFiles, onSceneChange, persistLatestScene, userId]);
 
-  return <div className="whiteboard-shell">
+  return <div className="whiteboard-shell" onKeyDownCapture={event => {
+    if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return;
+    if (event.target instanceof Element && event.target.closest("input,textarea,[contenteditable=true],[role=dialog]")) return;
+    const key = event.key.toLowerCase();
+    if (key === "s" || key === "o") { event.preventDefault(); event.stopPropagation(); requestFile(key === "s" ? "save" : "load"); }
+  }} onDropCapture={event => { if (!allowLocalFiles && event.dataTransfer.files.length) { event.preventDefault(); event.stopPropagation(); } }}>
+    <WhiteboardFileActions onFileRequestConsumed={onFileRequestConsumed} openFileRequest={openFileRequest} request={fileRequest} allowLocalFiles={allowLocalFiles} workspaceId={workspaceId} getScene={() => latestScene.current} onLoad={scene => { onFileSceneLoaded?.(); setIgnoredPresentationId(presentRequest?.requestId ?? null); latestScene.current = scene; setInitialScene(scene); setLoadedVersion(value => value + 1); onSceneChange?.(scene); }} />
     <ExcalidrawAdapter
-      key={`${userId}:${libraryLoadAttempt}`}
+      key={`${userId}:${libraryLoadAttempt}:${loadedVersion}`}
+      onSaveRequest={() => requestFile("save")}
+      onLoadRequest={() => requestFile("load")}
       initialScene={initialScene}
       onChange={handleChange}
+      allowLocalFiles={allowLocalFiles}
       canManageLibrary={canManageLibrary}
-      presentRequest={presentRequest}
+      presentRequest={presentRequest?.requestId === ignoredPresentationId ? null : presentRequest}
       onLibraryLoadError={setLibraryLoadError}
       onLibraryLoadReady={() => setLibraryLoadError(null)}
       onLibraryPublishError={setLibraryPublishError}
