@@ -17,7 +17,15 @@ export function ImportedDocumentPreview({ file, children }: { file: ImportedFile
   </div>;
 }
 
-export function RemoteDocumentPreview({ request, onClose }: { request: FilesPanelPreviewRequest; onClose: () => void }) {
+export function RemoteDocumentPreview({
+  request,
+  onClose,
+  textMode,
+}: {
+  request: FilesPanelPreviewRequest;
+  onClose: () => void;
+  textMode?: boolean;
+}) {
   const visualKind = visualFileKind(request.name, request.mediaType);
   const structured = visualKind !== null;
   const [fullReader, setFullReader] = useState(false);
@@ -48,7 +56,17 @@ export function RemoteDocumentPreview({ request, onClose }: { request: FilesPane
       : visualKind === "image" ? <ImageFilePreview key={request.url} src={request.url} name={request.name} />
       : <iframe title={`预览 ${request.name}`} src={request.url} className="docx-file-frame" />}
   </section>;
-  if (structured || fullReader) return <FileSpaceReader fileId={request.id} name={request.name} workspaceId={request.workspaceId} />;
+  if (structured || fullReader) {
+    return (
+      <FileSpaceReader
+        fileId={request.id}
+        name={request.name}
+        workspaceId={request.workspaceId}
+        showText={visualKind === "pdf" ? textMode : undefined}
+        hideModeToggle={textMode !== undefined}
+      />
+    );
+  }
   if (error) return <div className="files-panel-error" role="alert">{error}
     {request.source === "storage" && <><button type="button" onClick={() => setFullReader(true)}>尝试分段读取</button><a href={storageFileDownloadUrl(request.id, request.workspaceId)} download><Download size={14} />下载文件</a></>}
     <button type="button" aria-label="关闭文件预览提示" onClick={onClose}><X size={14} /></button>
