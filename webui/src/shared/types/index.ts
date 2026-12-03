@@ -267,6 +267,71 @@ export interface TeacherBookArchiveImportPreview {
   warnings: string[];
 }
 
+export interface DistributeBookSourceTopic {
+  id: string;
+  name: string;
+  status: "enabled" | "disabled";
+  total_points: number;
+  published_points: number;
+}
+
+export interface DistributeBookBlueprintCounts {
+  exercise: number;
+  review: number;
+  guided: number;
+}
+
+export interface DistributeBookClassroomTarget {
+  classroom_id: string;
+  classroom_name: string;
+  workspace_id: string;
+  workspace_name: string;
+  teacher_names: string[];
+  topic_count: number;
+  published_page_count: number;
+  is_same_workspace: boolean;
+}
+
+export interface DistributeTeacherBookTargetsResponse {
+  source_workspace_id: string;
+  topics: DistributeBookSourceTopic[];
+  blueprint_counts: DistributeBookBlueprintCounts;
+  classrooms: DistributeBookClassroomTarget[];
+}
+
+export interface DistributeTeacherBookRequest {
+  classroom_ids: string[];
+  topic_ids?: string[];
+  mode: "merge" | "replace";
+  source_scope: "published" | "draft";
+  publish_immediately: boolean;
+  include_blueprints: boolean;
+}
+
+export interface DistributeBookTargetResult {
+  workspace_id: string;
+  classroom_ids: string[];
+  classroom_names: string[];
+  topics_created: number;
+  topics_updated: number;
+  points_created: number;
+  points_updated: number;
+  pages_written: number;
+  pages_published: number;
+  assets_copied: number;
+  files_copied: number;
+  blueprints_copied: number;
+}
+
+export interface DistributeTeacherBookResponse {
+  source_workspace_id: string;
+  mode: "merge" | "replace";
+  source_scope: "published" | "draft";
+  publish_immediately: boolean;
+  include_blueprints: boolean;
+  targets: DistributeBookTargetResult[];
+}
+
 export interface TeacherDistribution { name: string; count: number; percentage: number }
 
 export interface TeacherMonthlyQuestionStatistics {
