@@ -17,7 +17,7 @@ from server.infrastructure.mysql.engine import create_engine, create_session_fac
 
 from .commands import command_expired, create_sandbox_manager_command_store
 from .manager import WarmPoolManager
-from .manager_rpc import create_sandbox_manager_rpc_server
+from .manager_rpc import RedisSandboxManagerRpcServer, create_sandbox_manager_rpc_server
 from .optimization import AdaptivePoolPolicy
 from .metrics import create_sandbox_adaptive_state_store, create_sandbox_metrics_store
 from .runtime_factory import create_kubernetes_runtime_client, create_runtime_adapter
@@ -109,6 +109,16 @@ async def process_manager_command(
     return await acknowledge()
 
 
+async def _serve_manager_requests(server: RedisSandboxManagerRpcServer) -> None:
+    while True:
+        try:
+            await server.process_once(block_ms=250)
+        except Exception:
+            # Back off on a Redis outage without coupling request consumption
+            # to a slow Docker reconciliation, refill, or operator command.
+            await asyncio.sleep(0.1)
+
+
 async def run_forever() -> None:
     image = settings.NLP_AGENT_SANDBOX_DOCKER_IMAGE_DIGEST.strip()
     target = settings.NLP_AGENT_SANDBOX_WARM_POOL_READY_TARGET
@@ -169,6 +179,10 @@ async def run_forever() -> None:
         command_cursor = "0-0"
     pending_commands: list[dict[str, str]] = []
     next_reconcile = 0.0
+    rpc_task = (
+        asyncio.create_task(_serve_manager_requests(rpc_server), name="sandbox-manager-rpc")
+        if rpc_server is not None else None
+    )
     try:
         while True:
             now_monotonic = time.monotonic()
@@ -180,11 +194,6 @@ async def run_forever() -> None:
                     # control plane.  The next scheduled pass retries it.
                     pass
                 next_reconcile = now_monotonic + max(5, settings.NLP_AGENT_SANDBOX_RECONCILE_INTERVAL_S)
-            if rpc_server is not None:
-                try:
-                    await rpc_server.process_once(block_ms=25)
-                except Exception:
-                    pass
             if command_store is not None:
                 try:
                     command_cursor, commands = await command_store.read(after_id=command_cursor, block_ms=1)
@@ -233,11 +242,14 @@ async def run_forever() -> None:
                         pass
             await asyncio.sleep(0.05)
     finally:
+        if rpc_task is not None:
+            rpc_task.cancel()
+            await asyncio.gather(rpc_task, return_exceptions=True)
+        if rpc_server is not None:
+            await rpc_server.close()
         await manager.close()
         if command_store is not None:
             await command_store.close()
-        if rpc_server is not None:
-            await rpc_server.close()
         if adaptive_state_store is not None:
             await adaptive_state_store.close()
         if metrics_store is not None:

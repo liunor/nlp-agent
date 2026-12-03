@@ -117,6 +117,26 @@ def test_scratch_queue_deadline_stops_before_starting_a_runtime(monkeypatch):
     docker.run_scratch.assert_not_awaited()
 
 
+async def test_scratch_waiting_for_execution_slot_does_not_hold_host_lock(monkeypatch):
+    import server.sandbox.manager as module
+
+    manager, docker = _scratch_manager(monkeypatch)
+    monkeypatch.setattr(module, "SCRATCH_ADMISSION_TIMEOUT_SECONDS", 0.02)
+    manager._execution_semaphore = asyncio.Semaphore(0)
+    host_lock_entered = asyncio.Event()
+
+    @asynccontextmanager
+    async def host_lock(_path):
+        host_lock_entered.set()
+        yield
+
+    monkeypatch.setattr(module, "host_budget_lock", host_lock)
+    with pytest.raises(RuntimeError, match="capacity is busy"):
+        await manager.run_scratch(source="print(1)")
+    assert not host_lock_entered.is_set()
+    docker.run_scratch.assert_not_awaited()
+
+
 def test_reconcile_does_not_remove_an_active_scratch_as_an_orphan(monkeypatch):
     import server.sandbox.manager as module
 

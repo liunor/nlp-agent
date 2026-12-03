@@ -1,9 +1,56 @@
 from __future__ import annotations
 
+import asyncio
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+
+async def test_manager_consumes_requests_while_reconciliation_is_waiting(monkeypatch):
+    from server.sandbox import manager_runner as runner
+
+    reconciling = asyncio.Event()
+    request_read = asyncio.Event()
+    waiting_for_host = asyncio.Event()
+
+    async def reconcile():
+        reconciling.set()
+        await waiting_for_host.wait()
+
+    async def consume_request(**_kwargs):
+        await reconciling.wait()
+        request_read.set()
+        await waiting_for_host.wait()
+
+    manager = SimpleNamespace(reconcile=reconcile, close=AsyncMock())
+    rpc = SimpleNamespace(process_once=consume_request, close=AsyncMock())
+    engine = SimpleNamespace(dispose=AsyncMock())
+    monkeypatch.setattr(runner.settings, "NLP_AGENT_SANDBOX_DOCKER_IMAGE_DIGEST", "sandbox-image")
+    monkeypatch.setattr(runner.settings, "NLP_AGENT_SANDBOX_WARM_POOL_READY_TARGET", 1)
+    monkeypatch.setattr(runner.settings, "NLP_AGENT_SANDBOX_ADAPTIVE_POOL_ENABLED", False)
+    monkeypatch.setattr(runner.settings, "NLP_AGENT_DATABASE_URL", "mysql+aiomysql://user:password@localhost/fixture")
+    monkeypatch.setattr(runner, "create_engine", lambda _config: engine)
+    monkeypatch.setattr(runner, "create_session_factory", lambda _engine: None)
+    monkeypatch.setattr(runner, "create_runtime_adapter", lambda **_options: None)
+    monkeypatch.setattr(runner, "WarmPoolManager", lambda **_options: manager)
+    monkeypatch.setattr(runner, "create_sandbox_manager_command_store", lambda: None)
+    monkeypatch.setattr(runner, "create_sandbox_manager_rpc_server", lambda _manager: rpc)
+
+    task = asyncio.create_task(runner.run_forever())
+    response = asyncio.create_task(request_read.wait())
+    try:
+        done, _ = await asyncio.wait((task, response), timeout=1, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            await task
+        assert response in done
+    finally:
+        response.cancel()
+        task.cancel()
+        await asyncio.gather(response, task, return_exceptions=True)
+    rpc.close.assert_awaited_once()
+    manager.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio

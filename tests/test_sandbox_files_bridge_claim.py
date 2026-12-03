@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -151,6 +152,30 @@ async def test_files_claim_replaces_stopped_runtime_even_with_matching_mount(bri
     f.manager.destroy_runtime.assert_awaited_once_with(
         first.runtime.id, reason="docker.container.stopped", refill=False
     )
+
+
+async def test_timed_out_claim_does_not_create_a_runtime_after_lock_releases(bridge_claim, monkeypatch):
+    import server.sandbox.manager as module
+
+    f = bridge_claim
+    monkeypatch.setattr(module, "FILES_CLAIM_ADMISSION_TIMEOUT_SECONDS", 0.02)
+    gate = asyncio.Lock()
+
+    @asynccontextmanager
+    async def host_lock(_path):
+        async with gate:
+            yield
+
+    monkeypatch.setattr(module, "host_budget_lock", host_lock)
+    async with gate:
+        with pytest.raises(SandboxCapacityError) as error:
+            await f.manager.claim(f.scope, lease_id=f.lease.id)
+        assert error.value.code == "sandbox_host_admission_busy"
+    f.manager._create_one.assert_not_awaited()
+
+    claim = await f.manager.claim(f.scope, lease_id=f.lease.id)
+    assert claim is not None
+    f.manager._create_one.assert_awaited_once()
 
 
 async def test_files_claim_rechecks_revocation_after_slow_provisioning_and_destroys_container(bridge_claim):

@@ -1,8 +1,8 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { ToolDock } from "./ToolDock";
 
-const mocks = vi.hoisted(() => ({ lease: vi.fn(), usage: vi.fn(), execute: vi.fn() }));
-vi.mock("@/platform/http/api", () => ({ api: { ensureSandboxLease: mocks.lease, getSandboxUsage: mocks.usage, executeSandbox: mocks.execute } }));
+const mocks = vi.hoisted(() => ({ lease: vi.fn(), usage: vi.fn(), execute: vi.fn(), restart: vi.fn() }));
+vi.mock("@/platform/http/api", () => ({ api: { ensureSandboxLease: mocks.lease, getSandboxUsage: mocks.usage, executeSandbox: mocks.execute, restartSandbox: mocks.restart } }));
 vi.mock("./FilesPanel", () => ({ FilesPanel: () => null }));
 vi.mock("./SandboxArtifactFrame", () => ({ SandboxArtifactFrame: () => null }));
 
@@ -33,6 +33,7 @@ beforeEach(() => {
   mocks.lease.mockReset();
   mocks.usage.mockReset();
   mocks.execute.mockReset();
+  mocks.restart.mockReset();
 });
 afterEach(() => { vi.useRealTimers(); });
 
@@ -87,6 +88,30 @@ it("stops retrying a failed file mount and explains what failed", async () => {
   expect(mocks.lease).toHaveBeenCalledTimes(1);
   expect(screen.getByRole("status")).toHaveTextContent("无法连接文件空间");
   expect(screen.getByRole("button", { name: "重试连接" })).toBeVisible();
+});
+
+it("releases a finished environment without reclaiming it until the user reconnects", async () => {
+  mocks.lease.mockResolvedValueOnce({ runtime_available: true, runtime: { ticket: "first-ticket" } })
+    .mockResolvedValue({ runtime_available: true, runtime: { ticket: "second-ticket" } });
+  mocks.usage.mockResolvedValue({});
+  mocks.restart.mockResolvedValue({ status: "restarted" });
+  showSandbox();
+  await act(async () => {});
+  fireEvent.change(screen.getByRole("textbox", { name: "沙箱代码" }), { target: { value: "print(42)" } });
+  fireEvent.click(screen.getByRole("button", { name: "释放环境" }));
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  expect(mocks.restart).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "释放环境" }));
+  fireEvent.click(screen.getByRole("button", { name: "确认释放" }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(mocks.restart).toHaveBeenCalledExactlyOnceWith("first-ticket");
+  expect(mocks.lease).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("button", { name: "运行代码" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "重新连接" }));
+  await act(async () => {});
+  expect(mocks.lease).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("textbox", { name: "沙箱代码" })).toHaveValue("print(42)");
+  expect(screen.getByRole("button", { name: "运行代码" })).toBeEnabled();
 });
 
 it("backs off and stops repeated network failures", async () => {

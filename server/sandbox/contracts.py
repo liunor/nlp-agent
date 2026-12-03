@@ -24,6 +24,7 @@ class SandboxScopeError(PermissionError):
 class SandboxCapacityError(RuntimeError):
     messages = {
         "sandbox_pool_runtime_limit": "All sandbox runtimes in this environment are occupied.",
+        "sandbox_host_admission_busy": "Another sandbox operation is using the host admission lock.",
         "sandbox_host_runtime_limit": "The sandbox host runtime limit has been reached.",
         "sandbox_host_memory_reserve": "Available host memory is below the amount needed for another sandbox.",
         "sandbox_host_disk_reserve": "Available host disk space is below the sandbox reserve.",
