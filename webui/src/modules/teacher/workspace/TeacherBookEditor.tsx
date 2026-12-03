@@ -1,4 +1,4 @@
-import { AlertCircle, Bold, BookOpenText, ChevronDown, Code2, Eye, EyeOff, FileText, FileUp, FolderPlus, Heading2, Italic, Link2, List, MessageSquareQuote, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Save, Search, Send, Trash2, Upload } from "lucide-react";
+import { AlertCircle, Bold, BookOpenText, ChevronDown, Code2, Eye, EyeOff, FileText, FileUp, FolderPlus, Heading2, Italic, Link2, List, MessageSquareQuote, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Save, Search, Send, Share2, Trash2, Upload } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 
 import { api } from "@/platform/http/api";
@@ -12,7 +12,7 @@ import { TextInputDialog } from "@/shared/ui/TextInputDialog";
 import { addKnowledgeBookWhiteboardRef, renderKnowledgeBookWhiteboardRefs } from "@/modules/student/components/whiteboard/knowledgeBookRefs";
 import { WhiteboardLibraryManager } from "@/modules/student/components/whiteboard/WhiteboardLibraryManager";
 
-type Props = { workspaceId: string; catalog?: TeacherCatalog; onCatalogChange?: (catalog: TeacherCatalog) => void; onDirtyChange?: (dirty: boolean) => void };
+type Props = { workspaceId: string; catalog?: TeacherCatalog; onCatalogChange?: (catalog: TeacherCatalog) => void; onDirtyChange?: (dirty: boolean) => void; onOpenDistribute?: () => void };
 
 type MarkdownFormat = "bold" | "italic" | "heading" | "code" | "link" | "list" | "quote";
 
@@ -141,7 +141,7 @@ function sortBookTreeGroups(groups: TeacherBookTreeGroup[]): TeacherBookTreeGrou
   }));
 }
 
-export function TeacherBookEditor({ workspaceId, catalog, onCatalogChange, onDirtyChange }: Props) {
+export function TeacherBookEditor({ workspaceId, catalog, onCatalogChange, onDirtyChange, onOpenDistribute }: Props) {
   const [navigation, setNavigation] = useState<TeacherBookNavigationItem[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [page, setPage] = useState<TeacherBookPage | null>(null);
@@ -904,6 +904,7 @@ export function TeacherBookEditor({ workspaceId, catalog, onCatalogChange, onDir
         <label className="teacher-book-import"><FileText size={15} />上传教材文件<input type="file" accept=".md,.markdown,.txt,.csv,.json,.py,.js,.ts,.tsx,.jsx,.css,.scss,.html,.xml,.yaml,.yml,.sql,.java,.c,.cpp,.h,.hpp,.cs,.go,.rs,.rb,.php,.swift,.kt,.vue,.svelte,.toml,.ini,.env,text/*,application/json,application/xml" onChange={(event) => { void uploadBookFile(event.target.files?.[0]); event.currentTarget.value = ""; }} /></label>
         <button type="button" aria-expanded={!filesCollapsed} aria-controls="teacher-book-attachments" onClick={() => setFilesCollapsed((current) => !current)} disabled={!selectedId}><FileText size={15} />附件（{bookFiles.length}）<ChevronDown size={13} style={{ transform: filesCollapsed ? undefined : "rotate(180deg)" }} /></button>
         </div>
+        {onOpenDistribute && <button className="teacher-book-distribute" type="button" onClick={onOpenDistribute}><Share2 size={15} />下发教材到班级</button>}
         <button className="teacher-book-refresh" type="button" onClick={refreshDirectory} disabled={loading}><RefreshCw size={15} className={loading ? "spin" : ""} />刷新目录</button>
         {!filesCollapsed && <section className="teacher-book-attachments" id="teacher-book-attachments" aria-label="教材附件">
           <p>附件上传后会自动插入正文。删除文件前，请先移除正文中的引用。</p>

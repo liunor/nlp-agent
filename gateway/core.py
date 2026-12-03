@@ -1201,6 +1201,48 @@ class BackendGateway:
             asset_path,
         )
 
+    async def list_classroom_book_targets(
+        self,
+        principal: AuthenticatedPrincipal,
+    ) -> list[dict[str, Any]] | None:
+        if not principal.is_admin:
+            raise AccessDeniedError("仅管理员或开发者可查看全平台班级分发目标")
+        list_fn = getattr(self.repository, "list_classroom_book_targets", None)
+        if not callable(list_fn):
+            return None
+        return await asyncio.to_thread(list_fn)
+
+    async def distribute_teaching_book(
+        self,
+        principal: AuthenticatedPrincipal,
+        *,
+        source_workspace_id: str,
+        target_workspaces: list[str],
+        topic_ids: list[str] | None = None,
+        mode: str = "merge",
+        source_scope: str = "published",
+        publish_immediately: bool = True,
+        include_blueprints: bool = False,
+    ) -> dict[str, dict[str, int]]:
+        if not principal.is_admin:
+            raise AccessDeniedError("仅管理员或开发者可以将教材下发到班级")
+        authorization_service.require(
+            principal,
+            Permission.LEARNING_CONTENT_MANAGE,
+            workspace_id=source_workspace_id,
+        )
+        return await asyncio.to_thread(
+            self.repository.distribute_teaching_book,
+            source_workspace_id=source_workspace_id,
+            target_workspaces=target_workspaces,
+            topic_ids=topic_ids,
+            mode=mode,
+            source_scope=source_scope,
+            publish_immediately=publish_immediately,
+            include_blueprints=include_blueprints,
+            actor_user_id=principal.user_id,
+        )
+
     async def list_whiteboard_library(self, principal: AuthenticatedPrincipal) -> list[dict[str, Any]]:
         authorization_service.require(principal, Permission.LEARNING_CONTENT_READ_PUBLIC)
         return await asyncio.to_thread(self.repository.list_whiteboard_library)

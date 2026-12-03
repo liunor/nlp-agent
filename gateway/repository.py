@@ -26,6 +26,7 @@ from gateway.contracts import (
 from core.learning import ExerciseState, LearningContext, LearningProgress, knowledge_point_ids
 from core.user_settings import migrate_thinking_settings
 from gateway.analytics_time import localize_turn_time
+from gateway.book_distribution import build_workspace_distribution_plan, select_source_topics
 
 
 def _now() -> str:
@@ -919,39 +920,45 @@ class GatewayRepository:
             )
         return {"revision": revision, "settings": merged, "updated_at": updated_at}
 
-    def get_teaching_catalog(self, workspace_id: str) -> dict[str, Any]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT revision,catalog_json,updated_at FROM gateway_teaching_catalogs WHERE workspace_id=?",
-                (workspace_id,),
-            ).fetchone()
+    def _get_teaching_catalog_locked(self, workspace_id: str) -> dict[str, Any]:
+        row = self._conn.execute(
+            "SELECT revision,catalog_json,updated_at FROM gateway_teaching_catalogs WHERE workspace_id=?",
+            (workspace_id,),
+        ).fetchone()
         if row is None:
             return {"revision": 0, "catalog": {"workspace_id": workspace_id, "topics": [], "exercise_blueprints": [], "review_blueprints": [], "guided_blueprints": []}, "updated_at": None}
         return {"revision": int(row["revision"]), "catalog": json.loads(row["catalog_json"]), "updated_at": row["updated_at"]}
 
+    def get_teaching_catalog(self, workspace_id: str) -> dict[str, Any]:
+        with self._lock:
+            return self._get_teaching_catalog_locked(workspace_id)
+
+    def _write_teaching_catalog_locked(self, workspace_id: str, catalog: dict[str, Any]) -> dict[str, Any]:
+        current = self._get_teaching_catalog_locked(workspace_id)
+        revision = int(current["revision"]) + 1
+        updated_at = _now()
+        self._conn.execute(
+            """INSERT INTO gateway_teaching_catalogs(workspace_id,revision,catalog_json,updated_at)
+               VALUES (?,?,?,?) ON CONFLICT(workspace_id) DO UPDATE SET
+               revision=excluded.revision,catalog_json=excluded.catalog_json,updated_at=excluded.updated_at""",
+            (workspace_id, revision, json.dumps(catalog, ensure_ascii=False, separators=(",", ":")), updated_at),
+        )
+        self._conn.execute("DELETE FROM gateway_blueprints WHERE workspace_id=?", (workspace_id,))
+        for kind, field in (("exercise", "exercise_blueprints"), ("review", "review_blueprints"), ("guided", "guided_blueprints")):
+            for blueprint in catalog.get(field, []):
+                self._conn.execute(
+                    """INSERT INTO gateway_blueprints(workspace_id,blueprint_id,kind,topic_id,knowledge_point_id,level,status,blueprint_json,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (workspace_id, str(blueprint["id"]), kind, str(blueprint["topic_id"]),
+                     str(blueprint.get("knowledge_point_id", "legacy_unassigned")), None,
+                     str(blueprint.get("status", "draft")),
+                     json.dumps(blueprint, ensure_ascii=False, separators=(",", ":")), updated_at),
+                )
+        return {"revision": revision, "catalog": catalog, "updated_at": updated_at}
+
     def update_teaching_catalog(self, workspace_id: str, catalog: dict[str, Any]) -> dict[str, Any]:
         with self._lock, self._conn:
-            current = self.get_teaching_catalog(workspace_id)
-            revision = int(current["revision"]) + 1
-            updated_at = _now()
-            self._conn.execute(
-                """INSERT INTO gateway_teaching_catalogs(workspace_id,revision,catalog_json,updated_at)
-                   VALUES (?,?,?,?) ON CONFLICT(workspace_id) DO UPDATE SET
-                   revision=excluded.revision,catalog_json=excluded.catalog_json,updated_at=excluded.updated_at""",
-                (workspace_id, revision, json.dumps(catalog, ensure_ascii=False, separators=(",", ":")), updated_at),
-            )
-            self._conn.execute("DELETE FROM gateway_blueprints WHERE workspace_id=?", (workspace_id,))
-            for kind, field in (("exercise", "exercise_blueprints"), ("review", "review_blueprints"), ("guided", "guided_blueprints")):
-                for blueprint in catalog.get(field, []):
-                    self._conn.execute(
-                        """INSERT INTO gateway_blueprints(workspace_id,blueprint_id,kind,topic_id,knowledge_point_id,level,status,blueprint_json,updated_at)
-                           VALUES (?,?,?,?,?,?,?,?,?)""",
-                        (workspace_id, str(blueprint["id"]), kind, str(blueprint["topic_id"]),
-                         str(blueprint.get("knowledge_point_id", "legacy_unassigned")), None,
-                         str(blueprint.get("status", "draft")),
-                         json.dumps(blueprint, ensure_ascii=False, separators=(",", ":")), updated_at),
-                    )
-        return {"revision": revision, "catalog": catalog, "updated_at": updated_at}
+            return self._write_teaching_catalog_locked(workspace_id, catalog)
 
     def get_knowledge_page(self, workspace_id: str, knowledge_point_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1622,6 +1629,242 @@ class GatewayRepository:
             ).fetchall()
         candidates = [item for item in (json.loads(row["blueprint_json"]) for row in rows) if item.get("knowledge_point_id") in enabled_points]
         return random.choice(candidates) if candidates else None
+
+    def distribute_teaching_book(
+        self,
+        *,
+        source_workspace_id: str,
+        target_workspaces: list[str],
+        topic_ids: list[str] | None = None,
+        mode: str = "merge",
+        source_scope: str = "published",
+        publish_immediately: bool = True,
+        include_blueprints: bool = False,
+        actor_user_id: str,
+    ) -> dict[str, dict[str, int]]:
+        """Atomically clone selected textbook topics, pages, assets, files, and blueprints."""
+        if mode not in {"merge", "replace"}:
+            raise ValueError("下发模式必须是 merge 或 replace")
+        if source_scope not in {"published", "draft"}:
+            raise ValueError("来源内容范围必须是 published 或 draft")
+        unique_targets = sorted({ws for ws in target_workspaces if ws})
+        if not unique_targets:
+            raise ValueError("请至少选择一个目标班级")
+        if source_workspace_id in unique_targets:
+            raise ValueError("目标班级与当前来源属于同一个工作区，无需重复下发")
+
+        with self._lock, self._conn:
+            source_catalog = self._get_teaching_catalog_locked(source_workspace_id)["catalog"]
+            source_pages_by_point = {
+                str(row["knowledge_point_id"]): dict(row)
+                for row in self._conn.execute(
+                    "SELECT workspace_id,knowledge_point_id,draft_markdown,published_markdown,"
+                    "revision,published_revision,updated_at FROM gateway_knowledge_pages "
+                    "WHERE workspace_id=?",
+                    (source_workspace_id,),
+                ).fetchall()
+            }
+            selected_topics = select_source_topics(
+                source_catalog,
+                source_pages_by_point,
+                topic_ids=topic_ids,
+                source_scope=source_scope,  # type: ignore[arg-type]
+            )
+            source_assets_by_path = {
+                str(row["asset_path"]): dict(row)
+                for row in self._conn.execute(
+                    "SELECT asset_path,media_type,draft_content,published_content,sha256 "
+                    "FROM gateway_knowledge_book_assets WHERE workspace_id=?",
+                    (source_workspace_id,),
+                ).fetchall()
+            }
+            source_files_by_id = {
+                str(row["id"]).lower(): dict(row)
+                for row in self._conn.execute(
+                    "SELECT id,knowledge_point_id,original_name,display_name,media_type,"
+                    "content,sha256,created_by FROM gateway_knowledge_book_files "
+                    "WHERE workspace_id=?",
+                    (source_workspace_id,),
+                ).fetchall()
+            }
+            ref_state = "published" if source_scope == "published" else "draft"
+            source_file_refs_by_point: dict[str, list[str]] = {}
+            for row in self._conn.execute(
+                "SELECT knowledge_point_id,file_id FROM gateway_knowledge_book_file_refs "
+                "WHERE workspace_id=? AND state=? ORDER BY sort_order,file_id",
+                (source_workspace_id, ref_state),
+            ).fetchall():
+                source_file_refs_by_point.setdefault(
+                    str(row["knowledge_point_id"]), []
+                ).append(str(row["file_id"]))
+
+            summaries: dict[str, dict[str, int]] = {}
+            now = _now()
+            for target_ws in unique_targets:
+                target_catalog = self._get_teaching_catalog_locked(target_ws)["catalog"]
+                plan = build_workspace_distribution_plan(
+                    source_workspace_id=source_workspace_id,
+                    target_workspace_id=target_ws,
+                    selected_topics=selected_topics,
+                    source_catalog=source_catalog,
+                    source_assets_by_path=source_assets_by_path,
+                    source_files_by_id=source_files_by_id,
+                    source_file_refs_by_point=source_file_refs_by_point,
+                    target_catalog=target_catalog,
+                    mode=mode,  # type: ignore[arg-type]
+                    source_scope=source_scope,  # type: ignore[arg-type]
+                    publish_immediately=publish_immediately,
+                    include_blueprints=include_blueprints,
+                    actor_user_id=actor_user_id,
+                )
+                if mode == "replace":
+                    for table in (
+                        "gateway_knowledge_book_file_refs",
+                        "gateway_knowledge_book_files",
+                        "gateway_knowledge_book_assets",
+                        "gateway_knowledge_pages",
+                    ):
+                        self._conn.execute(
+                            f"DELETE FROM {table} WHERE workspace_id=?", (target_ws,)
+                        )
+
+                self._write_teaching_catalog_locked(target_ws, plan.next_catalog)
+
+                for file_item in plan.file_writes:
+                    file_bytes = bytes(file_item["content"])
+                    self._conn.execute(
+                        """INSERT INTO gateway_knowledge_book_files(
+                            id,workspace_id,knowledge_point_id,original_name,display_name,
+                            media_type,content,size_bytes,sha256,created_by,created_at,updated_at
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            workspace_id=excluded.workspace_id,
+                            knowledge_point_id=excluded.knowledge_point_id,
+                            original_name=excluded.original_name,
+                            display_name=excluded.display_name,
+                            media_type=excluded.media_type,
+                            content=excluded.content,
+                            size_bytes=excluded.size_bytes,
+                            sha256=excluded.sha256,
+                            updated_at=excluded.updated_at""",
+                        (
+                            str(file_item["id"]),
+                            target_ws,
+                            str(file_item["knowledge_point_id"]),
+                            str(file_item["original_name"]),
+                            str(file_item["display_name"]),
+                            str(file_item["media_type"]),
+                            sqlite3.Binary(file_bytes),
+                            len(file_bytes),
+                            str(file_item["sha256"]),
+                            str(file_item["created_by"]),
+                            now,
+                            now,
+                        ),
+                    )
+
+                for asset_item in plan.asset_writes:
+                    asset_bytes = bytes(asset_item["content"])
+                    if asset_item["publish"]:
+                        self._conn.execute(
+                            """INSERT INTO gateway_knowledge_book_assets(
+                                workspace_id,asset_path,media_type,draft_content,
+                                published_content,size_bytes,sha256,updated_at
+                            ) VALUES (?,?,?,?,?,?,?,?)
+                            ON CONFLICT(workspace_id,asset_path) DO UPDATE SET
+                                media_type=excluded.media_type,
+                                draft_content=excluded.draft_content,
+                                published_content=excluded.published_content,
+                                size_bytes=excluded.size_bytes,
+                                sha256=excluded.sha256,
+                                updated_at=excluded.updated_at""",
+                            (
+                                target_ws,
+                                str(asset_item["asset_path"]),
+                                str(asset_item["media_type"]),
+                                sqlite3.Binary(asset_bytes),
+                                sqlite3.Binary(asset_bytes),
+                                len(asset_bytes),
+                                str(asset_item["sha256"]),
+                                now,
+                            ),
+                        )
+                    else:
+                        self._conn.execute(
+                            """INSERT INTO gateway_knowledge_book_assets(
+                                workspace_id,asset_path,media_type,draft_content,
+                                size_bytes,sha256,updated_at
+                            ) VALUES (?,?,?,?,?,?,?)
+                            ON CONFLICT(workspace_id,asset_path) DO UPDATE SET
+                                media_type=excluded.media_type,
+                                draft_content=excluded.draft_content,
+                                size_bytes=excluded.size_bytes,
+                                sha256=excluded.sha256,
+                                updated_at=excluded.updated_at""",
+                            (
+                                target_ws,
+                                str(asset_item["asset_path"]),
+                                str(asset_item["media_type"]),
+                                sqlite3.Binary(asset_bytes),
+                                len(asset_bytes),
+                                str(asset_item["sha256"]),
+                                now,
+                            ),
+                        )
+
+                for page_item in plan.page_writes:
+                    point_id = str(page_item["knowledge_point_id"])
+                    markdown = str(page_item["markdown"])
+                    publish_flag = bool(page_item["publish"])
+                    existing_page = self._conn.execute(
+                        "SELECT revision FROM gateway_knowledge_pages "
+                        "WHERE workspace_id=? AND knowledge_point_id=?",
+                        (target_ws, point_id),
+                    ).fetchone()
+                    if existing_page is None:
+                        self._conn.execute(
+                            """INSERT INTO gateway_knowledge_pages(
+                                workspace_id,knowledge_point_id,draft_markdown,
+                                published_markdown,revision,published_revision,updated_at
+                            ) VALUES (?,?,?,?,?,?,?)""",
+                            (
+                                target_ws,
+                                point_id,
+                                markdown,
+                                markdown if publish_flag else None,
+                                1,
+                                1 if publish_flag else None,
+                                now,
+                            ),
+                        )
+                    else:
+                        next_rev = int(existing_page["revision"]) + 1
+                        if publish_flag:
+                            self._conn.execute(
+                                """UPDATE gateway_knowledge_pages
+                                   SET draft_markdown=?,published_markdown=?,
+                                       revision=?,published_revision=?,updated_at=?
+                                   WHERE workspace_id=? AND knowledge_point_id=?""",
+                                (markdown, markdown, next_rev, next_rev, now, target_ws, point_id),
+                            )
+                        else:
+                            self._conn.execute(
+                                """UPDATE gateway_knowledge_pages
+                                   SET draft_markdown=?,revision=?,updated_at=?
+                                   WHERE workspace_id=? AND knowledge_point_id=?""",
+                                (markdown, next_rev, now, target_ws, point_id),
+                            )
+                    file_ids = list(page_item["file_ids"])
+                    self._replace_knowledge_book_file_refs_in_transaction(
+                        target_ws, point_id, "draft", file_ids
+                    )
+                    if publish_flag:
+                        self._replace_knowledge_book_file_refs_in_transaction(
+                            target_ws, point_id, "published", file_ids
+                        )
+
+                summaries[target_ws] = plan.summary
+        return summaries
 
     def start_exercise_session(
         self,

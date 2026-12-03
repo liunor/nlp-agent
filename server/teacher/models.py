@@ -381,3 +381,75 @@ class TeacherBookArchiveImportPreview(StrictTeacherModel):
 
 class TeacherBookArchiveImportApplyRequest(TeacherBookArchiveImportPreviewRequest):
     expected_revisions: dict[str, int] = Field(max_length=1000)
+
+
+class DistributeBookSourceTopic(StrictTeacherModel):
+    id: str
+    name: str
+    status: Literal["enabled", "disabled"]
+    total_points: int = Field(ge=0)
+    published_points: int = Field(ge=0)
+
+
+class DistributeBookBlueprintCounts(StrictTeacherModel):
+    exercise: int = Field(default=0, ge=0)
+    review: int = Field(default=0, ge=0)
+    guided: int = Field(default=0, ge=0)
+
+
+class DistributeBookClassroomTarget(StrictTeacherModel):
+    classroom_id: str
+    classroom_name: str
+    workspace_id: str
+    workspace_name: str
+    teacher_names: list[str] = Field(default_factory=list)
+    topic_count: int = Field(ge=0)
+    published_page_count: int = Field(ge=0)
+    is_same_workspace: bool = False
+
+
+class DistributeTeacherBookTargetsResponse(StrictTeacherModel):
+    source_workspace_id: str
+    topics: list[DistributeBookSourceTopic] = Field(default_factory=list)
+    blueprint_counts: DistributeBookBlueprintCounts
+    classrooms: list[DistributeBookClassroomTarget] = Field(default_factory=list)
+
+
+class DistributeTeacherBookRequest(StrictTeacherModel):
+    classroom_ids: list[str] = Field(min_length=1, max_length=200)
+    topic_ids: list[str] | None = Field(default=None, max_length=100)
+    mode: Literal["merge", "replace"] = "merge"
+    source_scope: Literal["published", "draft"] = "published"
+    publish_immediately: bool = True
+    include_blueprints: bool = False
+
+    @field_validator("topic_ids")
+    @classmethod
+    def _validate_topic_ids(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and not value:
+            raise ValueError("请至少选择一个要下发的主题")
+        return value
+
+
+class DistributeBookTargetResult(StrictTeacherModel):
+    workspace_id: str
+    classroom_ids: list[str] = Field(default_factory=list)
+    classroom_names: list[str] = Field(default_factory=list)
+    topics_created: int = Field(ge=0)
+    topics_updated: int = Field(ge=0)
+    points_created: int = Field(ge=0)
+    points_updated: int = Field(ge=0)
+    pages_written: int = Field(ge=0)
+    pages_published: int = Field(ge=0)
+    assets_copied: int = Field(ge=0)
+    files_copied: int = Field(ge=0)
+    blueprints_copied: int = Field(ge=0)
+
+
+class DistributeTeacherBookResponse(StrictTeacherModel):
+    source_workspace_id: str
+    mode: Literal["merge", "replace"]
+    source_scope: Literal["published", "draft"]
+    publish_immediately: bool
+    include_blueprints: bool
+    targets: list[DistributeBookTargetResult] = Field(default_factory=list)

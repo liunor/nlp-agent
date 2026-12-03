@@ -149,6 +149,7 @@ from server.teacher.models import (
     UpdateTeacherBookFile,
     UpdateTeacherCatalog,
     UpdateTeachingGoals,
+    DistributeTeacherBookRequest,
 )
 from server.teacher.service import teacher_service
 from server.teacher.files import MAX_KNOWLEDGE_BOOK_FILE_BYTES
@@ -158,7 +159,12 @@ from server.rbac.service import (
     UnknownRoleError,
     rbac_service,
 )
-from server.infrastructure.mysql.models import RoleModel, UserModel, WorkspaceModel
+from server.infrastructure.mysql.models import (
+    ClassroomMemberModel,
+    RoleModel,
+    UserModel,
+    WorkspaceModel,
+)
 from server.sandbox.service import sandbox_lifecycle_service
 from server.sandbox.artifact_retention import purge_expired_artifacts
 from server.sandbox.metrics import record_sandbox_capacity_sample
@@ -3813,6 +3819,133 @@ def create_app(
                 title="教材批量包无效",
                 detail=str(error),
             )
+
+    async def _classroom_book_targets_fallback(request: Request) -> list[dict[str, Any]]:
+        gateway = request.app.state.gateway
+        if callable(getattr(gateway.repository, "list_classroom_book_targets", None)):
+            return []
+        factory = getattr(gateway, "authorization_session_factory", None)
+        if factory is None:
+            return []
+        async with factory() as session:
+            classrooms = list(
+                (
+                    await session.scalars(
+                        select(ClassroomModel)
+                        .where(ClassroomModel.status == "active")
+                        .order_by(ClassroomModel.name, ClassroomModel.id)
+                    )
+                ).all()
+            )
+            if not classrooms:
+                return []
+            ws_ids = {row.workspace_id for row in classrooms}
+            ws_names = {
+                ws_id: name
+                for ws_id, name in (
+                    await session.execute(
+                        select(WorkspaceModel.id, WorkspaceModel.name).where(
+                            WorkspaceModel.id.in_(ws_ids)
+                        )
+                    )
+                ).all()
+            }
+            teacher_rows = (
+                await session.execute(
+                    select(
+                        ClassroomMemberModel.classroom_id,
+                        UserModel.display_name,
+                        UserModel.username,
+                    )
+                    .join(UserModel, UserModel.id == ClassroomMemberModel.user_id)
+                    .where(
+                        ClassroomMemberModel.classroom_id.in_([row.id for row in classrooms]),
+                        ClassroomMemberModel.member_role == "teacher",
+                        ClassroomMemberModel.status == "active",
+                        UserModel.status == "active",
+                        UserModel.deleted_at.is_(None),
+                    )
+                    .order_by(UserModel.display_name, UserModel.username)
+                )
+            ).all()
+        teachers_by_classroom: dict[str, list[str]] = {}
+        for cid, display_name, username in teacher_rows:
+            label = str(display_name or username or "").strip()
+            if label:
+                teachers_by_classroom.setdefault(str(cid), []).append(label)
+        return [
+            {
+                "classroom_id": str(row.id),
+                "classroom_name": str(row.name),
+                "workspace_id": str(row.workspace_id),
+                "workspace_name": str(ws_names.get(row.workspace_id) or row.workspace_id),
+                "teacher_names": teachers_by_classroom.get(str(row.id), []),
+            }
+            for row in classrooms
+        ]
+
+    @app.get("/api/v1/teacher/book/{workspace_id}/distribute/targets", tags=["teacher"])
+    async def get_teacher_book_distribute_targets(
+        workspace_id: str,
+        request: Request,
+        principal: Principal,
+    ):
+        fallback = await _classroom_book_targets_fallback(request)
+        return await teacher_service.distribute_book_targets(
+            principal,
+            request.app.state.gateway,
+            workspace_id,
+            classrooms_fallback=fallback,
+        )
+
+    @app.post("/api/v1/teacher/book/{workspace_id}/distribute", tags=["teacher"])
+    async def distribute_teacher_book(
+        workspace_id: str,
+        body: DistributeTeacherBookRequest,
+        request: Request,
+        principal: Principal,
+        _claims: WriteClaims,
+    ):
+        fallback = await _classroom_book_targets_fallback(request)
+        try:
+            result = await teacher_service.distribute_teacher_book(
+                principal,
+                request.app.state.gateway,
+                workspace_id,
+                body,
+                classrooms_fallback=fallback,
+            )
+        except ValueError as error:
+            return _problem(
+                request,
+                status_code=422,
+                code="invalid_book_distribution",
+                title="教材下发失败",
+                detail=str(error),
+            )
+        factory = getattr(request.app.state.gateway, "authorization_session_factory", None)
+        if factory is not None:
+            async with factory() as session:
+                async with session.begin():
+                    await rbac_service.audit(
+                        session,
+                        actor_user_id=principal.user_id,
+                        target_user_id=None,
+                        decision="allow",
+                        reason_code="teaching_book_distributed",
+                        permission_code=Permission.LEARNING_CONTENT_MANAGE.value,
+                        resource_type="workspace",
+                        resource_id=workspace_id,
+                        detail={
+                            "mode": body.mode,
+                            "source_scope": body.source_scope,
+                            "publish_immediately": body.publish_immediately,
+                            "include_blueprints": body.include_blueprints,
+                            "topic_ids": body.topic_ids,
+                            "targets": [item["workspace_id"] for item in result["targets"]],
+                        },
+                    )
+        return result
 
     @app.get("/api/v1/learning/book/{workspace_id}/assets/{asset_path:path}", tags=["learning"])
     async def get_learning_book_asset(
