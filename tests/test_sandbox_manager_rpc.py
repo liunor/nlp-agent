@@ -48,12 +48,20 @@ def test_manager_rpc_client_round_trips_signed_request() -> None:
     assert asyncio.run(exercise()) == {"status": "completed"}
 
 
-@pytest.mark.parametrize("failure", ["capacity", "timeout", "legacy_timeout"])
-async def test_scratch_failure_reason_survives_signed_rpc(failure) -> None:
-    from server.sandbox.contracts import SandboxCapacityError, SandboxScratchTimeoutError
+@pytest.mark.parametrize("failure", ["capacity", "timeout", "legacy_timeout", "claim_capacity", "claim_startup"])
+async def test_sandbox_failure_reason_survives_signed_rpc(failure) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from server.sandbox.contracts import SandboxCapacityError, SandboxScope, SandboxScratchTimeoutError, SandboxStartupError
     from server.sandbox.manager_rpc import RedisSandboxManagerRpcClient, RedisSandboxManagerRpcServer
 
     class Manager:
+        async def claim(self, _scope, *, lease_id):
+            assert lease_id == "lease"
+            if failure == "claim_startup":
+                raise SandboxStartupError("sandbox_files_mount_failed")
+            raise SandboxCapacityError("sandbox_pool_runtime_limit", actual=4, threshold=4)
+
         async def run_scratch(self, **_kwargs):
             if failure == "timeout":
                 raise SandboxScratchTimeoutError()
@@ -77,6 +85,17 @@ async def test_scratch_failure_reason_survives_signed_rpc(failure) -> None:
     redis = Redis()
     server = RedisSandboxManagerRpcServer(redis, manager=Manager(), secret="fixture")
     client = RedisSandboxManagerRpcClient(redis, secret="fixture")
+    scope = SandboxScope("user", "session", "workspace", 1, datetime.now(UTC) + timedelta(minutes=5))
+    if failure == "claim_capacity":
+        with pytest.raises(SandboxCapacityError) as denied:
+            await client.claim(scope, lease_id="lease")
+        assert denied.value.code == "sandbox_pool_runtime_limit"
+        return
+    if failure == "claim_startup":
+        with pytest.raises(SandboxStartupError) as denied:
+            await client.claim(scope, lease_id="lease")
+        assert denied.value.code == "sandbox_files_mount_failed"
+        return
     if failure != "capacity":
         with pytest.raises(SandboxScratchTimeoutError):
             await client.run_scratch(source="print(1)")

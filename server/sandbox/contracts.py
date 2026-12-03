@@ -23,6 +23,7 @@ class SandboxScopeError(PermissionError):
 
 class SandboxCapacityError(RuntimeError):
     messages = {
+        "sandbox_pool_runtime_limit": "All sandbox runtimes in this environment are occupied.",
         "sandbox_host_runtime_limit": "The sandbox host runtime limit has been reached.",
         "sandbox_host_memory_reserve": "Available host memory is below the amount needed for another sandbox.",
         "sandbox_host_disk_reserve": "Available host disk space is below the sandbox reserve.",
@@ -35,6 +36,19 @@ class SandboxCapacityError(RuntimeError):
         if type(threshold) not in (int, float) or not math.isfinite(threshold):
             raise ValueError("sandbox capacity threshold must be numeric")
         self.threshold = threshold
+
+
+class SandboxStartupError(RuntimeError):
+    """A runtime could not be prepared for an authenticated claim."""
+
+    messages = {
+        "sandbox_files_mount_failed": "The sandbox file mount could not be prepared.",
+        "sandbox_kernel_start_failed": "The sandbox kernel could not be started.",
+    }
+
+    def __init__(self, code: str) -> None:
+        super().__init__(self.messages[code])
+        self.code = code
 
 
 class SandboxScratchTimeoutError(TimeoutError):

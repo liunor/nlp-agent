@@ -68,6 +68,27 @@ it("bounds waiting for an unavailable pool instead of polling forever", async ()
   expect(screen.getByRole("button", { name: "运行代码" })).toBeDisabled();
 });
 
+it("waits for a free slot and enables execution once the next claim succeeds", async () => {
+  mocks.lease.mockResolvedValueOnce({ ...warming, pool_status: "busy" }).mockResolvedValue(ready);
+  showSandbox();
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+  expect(screen.getByRole("status")).toHaveTextContent("容量暂时不足");
+  expect(mocks.lease).toHaveBeenCalledTimes(1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_501); });
+  expect(screen.getByRole("button", { name: "运行代码" })).toBeEnabled();
+});
+
+it("stops retrying a failed file mount and explains what failed", async () => {
+  mocks.lease.mockResolvedValue({
+    ...warming, pool_status: "startup_failed", pool_reason: "sandbox_files_mount_failed",
+  });
+  showSandbox();
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(mocks.lease).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("status")).toHaveTextContent("无法连接文件空间");
+  expect(screen.getByRole("button", { name: "重试连接" })).toBeVisible();
+});
+
 it("backs off and stops repeated network failures", async () => {
   mocks.lease.mockRejectedValue(new TypeError("network unavailable"));
   showSandbox();

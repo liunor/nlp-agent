@@ -170,6 +170,12 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, executionDisabled
         .then((value) => {
           if (!active || stopped) return;
           consecutiveErrors = 0;
+          if (value.pool_status === "startup_failed") {
+            stopWaiting(value.pool_reason === "sandbox_files_mount_failed"
+              ? "代码环境暂时无法连接文件空间，请重试连接。"
+              : "代码内核启动失败，请重试连接。");
+            return;
+          }
           const ticket = value.runtime?.ticket ?? null;
           if (value.runtime_profile) setRuntimeProfile(value.runtime_profile);
           setRuntimeUsage(null);
@@ -183,9 +189,12 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, executionDisabled
           updateRuntimeTicket(ticket);
           setRuntimeAllowsNullTicket(isInMemory || value.runtime === undefined);
           setLeaseStatus(ready ? "ready" : "creating");
-          setLeaseNotice(ready ? "" : "正在等待可用的代码环境；等待超过一分钟会停止自动申请。");
+          const busy = value.pool_status === "busy";
+          setLeaseNotice(ready ? "" : busy
+            ? "代码沙箱容量暂时不足，正在等待空位。"
+            : "正在等待可用的代码环境；等待超过一分钟会停止自动申请。");
           setTimeline([{ id: Date.now(), label: ready ? "运行环境已就绪" : "等待可用的运行环境", detail: ready ? "已绑定当前会话。" : "环境正在准备或服务器暂时繁忙。" }]);
-          if (!ready) retryTimer = window.setTimeout(acquireLease, 1_000);
+          if (!ready) retryTimer = window.setTimeout(acquireLease, busy ? 2_000 + Math.random() * 1_000 : 1_000);
         })
         .catch((error: unknown) => {
           if (!active || stopped) return;
