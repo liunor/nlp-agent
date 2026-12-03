@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from configs.settings import settings
 
-from .contracts import SandboxCapacityError, SandboxScope, SandboxScratchTimeoutError
+from .contracts import SandboxCapacityError, SandboxScope, SandboxScratchTimeoutError, SandboxStartupError
 
 
 REQUEST_STREAM = "nova:sandbox:manager:rpc:requests"
@@ -159,7 +159,7 @@ class RedisSandboxManagerRpcClient:
                         # infrastructure 500/503 after crossing Redis RPC.
                         if message.startswith("PermissionError:"):
                             raise PermissionError("Sandbox runtime permission denied")
-                        if method == "run_scratch" and message.startswith("SandboxCapacityError:"):
+                        if method in {"claim", "run_scratch"} and message.startswith("SandboxCapacityError:"):
                             try:
                                 detail = json.loads(parsed.get("payload", "{}"))
                                 capacity_error = SandboxCapacityError(**detail)
@@ -167,6 +167,13 @@ class RedisSandboxManagerRpcClient:
                                 pass
                             else:
                                 raise capacity_error
+                        if method == "claim" and message.startswith("SandboxStartupError:"):
+                            try:
+                                startup_error = SandboxStartupError(json.loads(parsed.get("payload", "{}"))["code"])
+                            except (TypeError, ValueError, KeyError):
+                                pass
+                            else:
+                                raise startup_error
                         if method == "run_scratch" and message in {
                             f"SandboxScratchTimeoutError: {SandboxScratchTimeoutError.message}",
                             "TimeoutError: sandbox scratch execution timed out",
@@ -578,6 +585,8 @@ class RedisSandboxManagerRpcServer:
                 ok = "0"
                 encoded = _json({"code": exc.code, "actual": exc.actual, "threshold": exc.threshold})
                 error = f"{type(exc).__name__}: {exc}"
+            except SandboxStartupError as exc:
+                ok, encoded, error = "0", _json({"code": exc.code}), f"{type(exc).__name__}: {exc}"
             except Exception as exc:
                 ok, encoded, error = "0", "{}", f"{type(exc).__name__}: {exc}"[:500]
             if callable(dedupe):

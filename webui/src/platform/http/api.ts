@@ -485,6 +485,7 @@ export const api = {
       runtime: { id: string; generation: number; ticket: string | null } | { kind: "inmemory"; ticket: null } | null;
       runtime_profile: SandboxRuntimeProfile;
       pool_status?: string;
+      pool_reason?: string;
     }>("/sandbox/lease", { method: "POST" }),
   executeSandbox: (source: string, ticket: string | null) => request<{ status?: string; stdout: string; stderr: string; ticket?: string; execution_id?: string; execution_metrics?: { duration_ms: number; output_bytes: number }; artifacts?: Array<{ id: string; mime_type: string }> }>("/sandbox/execute", { method: "POST", body: JSON.stringify({ source, ticket }) }),
   getSandboxUsage: (ticket: string | null) => request<SandboxRuntimeUsage>("/sandbox/usage", { method: "POST", body: JSON.stringify({ ticket }) }),
