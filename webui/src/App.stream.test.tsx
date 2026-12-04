@@ -502,7 +502,7 @@ describe("student stream rendering", () => {
     expect(input).toHaveValue("");
   });
 
-  it("offers the current source as a browser download", async () => {
+  it("routes download through a destination picker", async () => {
     const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
     render(<App />);
 
@@ -511,7 +511,8 @@ describe("student stream rendering", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "沙箱代码" }), { target: { value: "print('download')" } });
     fireEvent.click(screen.getByRole("button", { name: "下载代码" }));
 
-    expect(anchorClick).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog",{name:"保存到…"})).toBeInTheDocument();
+    expect(anchorClick).not.toHaveBeenCalled();
     anchorClick.mockRestore();
   });
 

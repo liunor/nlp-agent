@@ -1,3 +1,4 @@
+import { beginSandboxCodeOpen } from "@/modules/student/components/sandbox-code-routing";
 import { createUuid } from "@/shared/utils/uuid";
 import type { WhiteboardOpenFileRequest } from "@/modules/student/components/whiteboard/WhiteboardFileActions";
 import { SHOW_STUDENT_SCHOOL_BRANDING } from "@/shared/branding";
@@ -258,6 +259,17 @@ export function StudentWorkspace({
     );
     setActiveTool(tool);
   }, []);
+  const consumeSandboxSource=useCallback(()=>setSandboxSource(null),[]);
+  useEffect(()=>{
+    const openCode=(event:Event)=>{
+      const detail=(event as CustomEvent<{userId:string|null;workspaceId?:string;source:string;filename:string}>).detail;
+      if(!detail || detail.userId!==(workspace.authSession?.user_id??null) || detail.workspaceId!==workspace.workspaceId)return;
+      setSandboxSource({source:detail.source,filename:detail.filename,userId:detail.userId,workspaceId:detail.workspaceId,requestId:Date.now()});
+      openTool("sandbox");
+    };
+    window.addEventListener("file-space:open-code",openCode);
+    return()=>window.removeEventListener("file-space:open-code",openCode);
+  },[openTool,workspace.authSession?.user_id,workspace.workspaceId]);
   const reorderTools = (
     draggedTool: ToolDockTool,
     targetTool: ToolDockTool,
@@ -285,6 +297,7 @@ export function StudentWorkspace({
         !/^(?:python|pytorch|py)$/i.test(language)
       )
         return;
+      beginSandboxCodeOpen();
       onOpenInSandbox?.(code, language);
       setSandboxSource((current) => ({
         source: code,
@@ -775,11 +788,12 @@ export function StudentWorkspace({
             />
           </Suspense>
         }
-        sandboxSource={sandboxSource}
+        sandboxSource={sandboxSource?.userId !== undefined && (sandboxSource.userId !== (workspace.authSession?.user_id??null) || sandboxSource.workspaceId !== workspace.workspaceId) ? null : sandboxSource}
         sandboxExecutionDisabled={workspace.isRunning}
         filesUserId={workspace.authSession?.user_id ?? null}
         filesWorkspaceId={workspace.workspaceId}
         fileUnreadCount={fileUnreadCount}
+        onSandboxSourceConsumed={consumeSandboxSource}
         filesOpenMessagesRequest={filesOpenMessagesRequest}
         filesOpenFilesRequest={filesOpenFilesRequest}
         filesPreview={

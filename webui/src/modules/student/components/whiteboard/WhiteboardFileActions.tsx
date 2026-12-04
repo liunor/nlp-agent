@@ -1,6 +1,5 @@
-import * as Dialog from "@radix-ui/react-dialog";
+import { FileDestinationDialog } from "../FileDestinationDialog";
 import { fileSave } from "browser-fs-access";
-import { Cloud, HardDrive, X } from "lucide-react";
 import { createPortal } from "react-dom";
 import { useEffect, useRef, useState } from "react";
 import { loadFromBlob } from "@excalidraw/excalidraw";
@@ -97,14 +96,7 @@ export function WhiteboardFileActions({ workspaceId, getScene, onLoad, request, 
   return <>
     {(busy || notice || (error && !pickerOpen)) && <div className="whiteboard-file-feedback">{busy && <span role="status">正在处理…</span>}{notice && <span role="status">{notice}</span>}{error && !pickerOpen && <span role="alert">{error}</span>}<button type="button" aria-label="关闭白板文件提示" onClick={() => {setNotice("");setError("");}}>×</button></div>}
     <input ref={localInput} hidden type="file" accept=".excalidraw,.json" aria-label="选择本地白板" onChange={event => { const file=event.target.files?.[0]; event.target.value=""; if(file) void localLoad(file); }} />
-    <Dialog.Root open={destination !== null} onOpenChange={open => {if(!open)setDestination(null);}}><Dialog.Portal><Dialog.Overlay className="file-picker-overlay" /><Dialog.Content className="file-picker-dialog whiteboard-destination-dialog">
-      <header><Dialog.Title>{destination === "save" ? "保存到…" : "从哪里打开？"}</Dialog.Title><Dialog.Close aria-label="关闭位置选择"><X size={18}/></Dialog.Close></header>
-      <Dialog.Description>{destination === "save" ? "选择白板文件的保存位置。" : "选择白板文件来源；加载后将替换当前画布，请先保存修改。"}</Dialog.Description>
-      <div className="whiteboard-destination-options">
-        <button type="button" disabled={busy} aria-label="文件空间" onClick={() => {const mode=destination;setDestination(null);setError("");setNotice("");if(mode==="save")setSaveOpen(true);else {setPickerOpen(true);void list([]);}}}><Cloud size={24}/><strong>文件空间</strong><span>保存到“我的文件”，可在其他设备继续使用</span></button>
-        {allowLocalFiles && <button type="button" disabled={busy} aria-label="本地文件" onClick={() => {const mode=destination;setDestination(null);setError("");setNotice("");if(mode==="save")void localSave();else localInput.current?.click();}}><HardDrive size={24}/><strong>本地文件</strong><span>选择电脑上的白板文件</span></button>}
-      </div>
-    </Dialog.Content></Dialog.Portal></Dialog.Root>
+    <FileDestinationDialog open={destination!==null} title={destination==="save"?"保存到…":"从哪里打开？"} description={destination==="save"?"选择白板文件的保存位置。":"选择白板文件来源；加载后将替换当前画布，请先保存修改。"} allowLocal={allowLocalFiles} busy={busy} onClose={()=>setDestination(null)} onCloud={()=>{const mode=destination;setDestination(null);setError("");setNotice("");if(mode==="save")setSaveOpen(true);else{setPickerOpen(true);void list([]);}}} onLocal={()=>{const mode=destination;setDestination(null);setError("");setNotice("");if(mode==="save")void localSave();else localInput.current?.click();}}/>
     {saveOpen && createPortal(<TextInputDialog open={saveOpen} title="保存白板到文件空间" description="保存为可再次编辑的白板文件；同名文件会提示冲突。" label="文件名" initialValue="我的白板" confirmLabel="保存到我的文件" onClose={() => setSaveOpen(false)} onConfirm={name => { void save(name); }} />, document.body)}
     <FileSpacePicker open={pickerOpen} title="从文件空间加载白板" description="选择 .excalidraw 文件替换当前画布，请先保存尚未保存的内容。" files={files} loading={loading || busy} error={error} nested={folders.length > 0} onClose={() => { generation.current++; setBusy(false); setPickerOpen(false); }} onBack={() => { void list(folders.slice(0, -1)); }} onChoose={file => { void choose(file); }} />
   </>;

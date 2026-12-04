@@ -1,3 +1,4 @@
+import { beginSandboxCodeOpen } from "./sandbox-code-routing";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -155,6 +156,28 @@ describe("FilesPanel", () => {
       expect(api.readStorageFile).not.toHaveBeenCalled();
       expect(screen.getByRole("tab",{name:"我的文件"})).toHaveAttribute("aria-selected","true");
     } finally {window.removeEventListener("file-space:open-whiteboard",listener);}
+  });
+
+  it.each([false,true])("routes Python to the editor only when the source is complete (truncated=%s)",async truncated=>{
+    vi.mocked(api.listStorageFiles).mockResolvedValue({items:[{id:"py",kind:"file",name:"lesson.py",size_bytes:20}] as never});
+    vi.mocked(api.readStorageFile).mockResolvedValue({content:"print(42)",truncated,bytes_read:9,mime_type:"text/x-python"});
+    const listener=vi.fn();window.addEventListener("file-space:open-code",listener);
+    try{render(<FilesPanel userId="u" workspaceId="w"/>);fireEvent.click(await screen.findByRole("button",{name:"查看 lesson.py"}));
+      if(truncated){expect(await screen.findByRole("alert")).toHaveTextContent("无法完整打开");expect(listener).not.toHaveBeenCalled();}
+      else{await waitFor(()=>expect(listener).toHaveBeenCalledTimes(1));expect(listener.mock.calls[0][0].detail).toMatchObject({source:"print(42)",filename:"lesson.py",userId:"u"});}
+    }finally{window.removeEventListener("file-space:open-code",listener);}
+  });
+
+  it("ignores a late file read after a newer assistant code command",async()=>{
+    let finish!:(value:Awaited<ReturnType<typeof api.readStorageFile>>)=>void;
+    vi.mocked(api.listStorageFiles).mockResolvedValue({items:[{id:"py",kind:"file",name:"slow.py",size_bytes:20}] as never});
+    vi.mocked(api.readStorageFile).mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve;}));
+    const listener=vi.fn();window.addEventListener("file-space:open-code",listener);
+    try{render(<FilesPanel userId="u" workspaceId="w"/>);fireEvent.click(await screen.findByRole("button",{name:"查看 slow.py"}));
+      beginSandboxCodeOpen();
+      await act(async()=>finish({content:"old",truncated:false,bytes_read:3,mime_type:"text/x-python"}));
+      expect(listener).not.toHaveBeenCalled();
+    }finally{window.removeEventListener("file-space:open-code",listener);}
   });
 
   it("shows independent Windows-like meters for core and personal file space", async () => {
