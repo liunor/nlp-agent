@@ -4,6 +4,7 @@ import { BookOpenCheck, BookOpenText, Code2, Contrast, Copy, Cpu, Download, File
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, DragEvent, KeyboardEvent, PointerEvent, ReactNode } from "react";
 import { api, type SandboxRuntimeProfile, type SandboxRuntimeUsage } from "@/platform/http/api";
+import { ConfirmDialog } from "@/shared/ui/ConfirmDialog";
 import { FilesPanel, type FilesPanelPreviewRequest } from "./FilesPanel";
 import { SandboxArtifactFrame } from "./SandboxArtifactFrame";
 import { cleanSandboxOutput, formatSandboxOutput } from "./sandbox-output";
@@ -93,7 +94,7 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
   // Keep the local in-memory preview immediately usable; a Docker response
   // without its mandatory ticket replaces this optimistic display with
   // “warming” before any privileged execution is attempted.
-  const [leaseStatus, setLeaseStatus] = useState<"creating" | "ready" | "error">("ready");
+  const [leaseStatus, setLeaseStatus] = useState<"creating" | "ready" | "error" | "released">("ready");
   const [leaseNotice, setLeaseNotice] = useState("");
   const [leaseAttempt, setLeaseAttempt] = useState(0);
   const [source, setSource] = useState(() => sourceRequest?.source ?? "# 在这里运行 Python 代码\n");
@@ -101,6 +102,8 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
   const [saveRequest,setSaveRequest]=useState<{id:number;source:string}|null>(null);
   const [result, setResult] = useState("");
   const [running, setRunning] = useState(false);
+  const [releaseOpen, setReleaseOpen] = useState(false);
+  const [releasing, setReleasing] = useState(false);
   const [runtimeTicket, setRuntimeTicket] = useState<string | null>(null);
   const runtimeTicketRef = useRef<string | null>(null);
   const updateRuntimeTicket = useCallback((ticket: string | null) => {
@@ -176,6 +179,12 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
         .then((value) => {
           if (!active || stopped) return;
           consecutiveErrors = 0;
+          if (value.pool_status === "startup_failed") {
+            stopWaiting(value.pool_reason === "sandbox_files_mount_failed"
+              ? "代码环境暂时无法连接文件空间，请重试连接。"
+              : "代码内核启动失败，请重试连接。");
+            return;
+          }
           const ticket = value.runtime?.ticket ?? null;
           if (value.runtime_profile) setRuntimeProfile(value.runtime_profile);
           setRuntimeUsage(null);
@@ -189,9 +198,12 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
           updateRuntimeTicket(ticket);
           setRuntimeAllowsNullTicket(isInMemory || value.runtime === undefined);
           setLeaseStatus(ready ? "ready" : "creating");
-          setLeaseNotice(ready ? "" : "正在等待可用的代码环境；等待超过一分钟会停止自动申请。");
+          const busy = value.pool_status === "busy";
+          setLeaseNotice(ready ? "" : busy
+            ? "代码沙箱容量暂时不足，正在等待空位。"
+            : "正在等待可用的代码环境；等待超过一分钟会停止自动申请。");
           setTimeline([{ id: Date.now(), label: ready ? "运行环境已就绪" : "等待可用的运行环境", detail: ready ? "已绑定当前会话。" : "环境正在准备或服务器暂时繁忙。" }]);
-          if (!ready) retryTimer = window.setTimeout(acquireLease, 1_000);
+          if (!ready) retryTimer = window.setTimeout(acquireLease, busy ? 2_000 + Math.random() * 1_000 : 1_000);
         })
         .catch((error: unknown) => {
           if (!active || stopped) return;
@@ -309,12 +321,37 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
     setOutputHeight((current) => Math.min(bounds.max, Math.max(bounds.min, current + change)));
   };
   const editorLines = source.split("\n");
+  const connectSandbox = () => {
+    setLeaseStatus("creating");
+    setLeaseNotice("正在申请运行环境。");
+    setLeaseAttempt((current) => current + 1);
+  };
+  const releaseSandbox = async () => {
+    if (running || executionDisabled || releasing || leaseStatus !== "ready") return;
+    setReleaseOpen(false);
+    setReleasing(true);
+    try {
+      await api.restartSandbox(runtimeTicketRef.current);
+      updateRuntimeTicket(null);
+      setRuntimeAllowsNullTicket(false);
+      setRuntimeUsage(null);
+      setLeaseStatus("released");
+      setLeaseNotice("本次运行环境已结束。需要时可重新连接。");
+      setTimeline((current) => [...current, {
+        id: Date.now(), label: "运行环境已结束", detail: "内核内存已清空。",
+      }]);
+    } catch {
+      setLeaseNotice("暂时无法释放运行环境，请稍后重试。");
+    } finally {
+      setReleasing(false);
+    }
+  };
   const runCode = () => {
         if (executionDisabled) {
           setResult("主对话生成期间暂不能运行沙箱。");
           return;
         }
-        if ((!runtimeTicket && !runtimeAllowsNullTicket) || leaseStatus !== "ready") {
+        if (releasing || releaseOpen || (!runtimeTicket && !runtimeAllowsNullTicket) || leaseStatus !== "ready") {
           setResult("运行环境仍在准备中，请稍候。");
           return;
         }
@@ -427,9 +464,10 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
       </div>
     </header>
     <SandboxCodeSave request={saveRequest} workspaceId={workspaceId} filename={filename} onSaved={setFilename}/>
-    {leaseNotice && <div className="sandbox-lease-notice" role="status"><span>{leaseNotice}</span>{leaseStatus === "error" && <button type="button" onClick={() => { setLeaseStatus("creating"); setLeaseNotice("正在重新申请运行环境。"); setLeaseAttempt((current) => current + 1); }}>重试连接</button>}</div>}
+    {leaseNotice && <div className="sandbox-lease-notice" role="status"><span>{leaseNotice}</span>{(leaseStatus === "error" || leaseStatus === "released") && <button type="button" onClick={connectSandbox}>{leaseStatus === "released" ? "重新连接" : "重试连接"}</button>}</div>}
+
     <div className="sandbox-environment-bar" aria-label="运行环境版本">
-      <div className={`sandbox-runtime-status ${leaseStatus}`}><i />{leaseStatus === "creating" ? "等待可用环境…" : leaseStatus === "ready" ? "Kernel 已就绪" : "运行环境不可用"}</div>
+      <div className={`sandbox-runtime-status ${leaseStatus}`}><i />{leaseStatus === "creating" ? "等待可用环境…" : leaseStatus === "ready" ? "Kernel 已就绪" : leaseStatus === "released" ? "环境已结束" : "运行环境不可用"}</div>
       <div className="sandbox-environment-core">
         <span>当前会话使用隔离运行环境</span><span>Python {runtimeProfile.python_version}</span><span>IPython Kernel {runtimeProfile.kernel_version}</span><span>PyTorch {runtimeProfile.pytorch_version} {runtimeProfile.pytorch_device}</span><span>{runtimeProfile.isolation}</span>
       </div>
@@ -457,16 +495,17 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
       <header>
         <div><Terminal size={15} /><strong>输出</strong><span>{running ? "运行中" : result ? "最近一次运行" : "等待运行"}</span></div>
         <div className="sandbox-phase-zero-actions">
-          <button type="button" disabled={executionDisabled || running || leaseStatus !== "ready"} onClick={runCode}><Play size={14} />{executionDisabled ? "主对话生成中" : running ? "运行中…" : "运行代码"}</button>
-          <button type="button" className="secondary" disabled={executionDisabled || running} onClick={() => {
-            void api.restartSandbox(runtimeTicketRef.current).then(() => { updateRuntimeTicket(null); setResult("运行环境已重置，请重新打开沙箱。"); setTimeline((current) => [...current, { id: Date.now(), label: "运行环境已重置", detail: "Kernel 内存状态已清空。" }]); }).catch(() => setResult("当前运行环境不可用。"));
-          }}><RotateCcw size={14} />重置</button>
+          <button type="button" disabled={executionDisabled || running || releasing || leaseStatus !== "ready"} onClick={runCode}><Play size={14} />{executionDisabled ? "主对话生成中" : running ? "运行中…" : "运行代码"}</button>
+          <button type="button" className="secondary" disabled={executionDisabled || running || releasing || leaseStatus !== "ready"} onClick={() => setReleaseOpen(true)}><RotateCcw size={14} />{releasing ? "释放中…" : "释放环境"}</button>
         </div>
       </header>
       <pre>{result || "# 点击“运行代码”后，标准输出和错误输出将在这里显示。"}</pre>
       {artifactUrls.length > 0 && <section className="sandbox-artifacts" aria-label="沙箱产物预览">{artifactUrls.map((url) => <SandboxArtifactFrame key={url} url={url} />)}</section>}
       {timeline.length > 0 && <p className="sandbox-last-event">{timeline.at(-1)?.label} · {timeline.at(-1)?.detail}</p>}
     </section>
+    <ConfirmDialog open={releaseOpen} title="释放代码环境？"
+      description="释放后，其他同学可使用这个名额。内核变量和临时文件会清空，编辑器里的代码会保留。"
+      confirmLabel="确认释放" onClose={() => setReleaseOpen(false)} onConfirm={() => { void releaseSandbox(); }} />
   </section>;
 }
 

@@ -32,7 +32,7 @@ from server.infrastructure.mysql.models import (
     UserModel,
 )
 
-from .contracts import SandboxCapacityError, SandboxScope, SandboxScratchTimeoutError
+from .contracts import SandboxCapacityError, SandboxScope, SandboxScratchTimeoutError, SandboxStartupError
 from .confirmation import SandboxConfirmationSigner, create_confirmation_replay_store
 from .events import default_sandbox_event_store
 from .execution_events import append_event_with_retry, execution_failure_payload, execution_result_failed
@@ -632,7 +632,10 @@ class SandboxModelToolService:
         manager = self._manager_for_docker()
         if manager is None or authorized.scope is None or authorized.lease_id is None:
             return _error("sandbox_unavailable", "Docker Sandbox Manager is not configured")
-        claim = await manager.claim(authorized.scope, lease_id=authorized.lease_id)
+        try:
+            claim = await manager.claim(authorized.scope, lease_id=authorized.lease_id)
+        except (SandboxCapacityError, SandboxStartupError) as error:
+            return _error(error.code, str(error))
         if claim is None:
             return _error("warming", "Sandbox runtime is warming; retry shortly")
         try:

@@ -487,9 +487,9 @@ def test_measured_profile_real_http_rpc_runsc_lifecycle(monkeypatch) -> None:
                     payload = response.json()
                     if payload["runtime_available"]:
                         return payload["runtime"]
-                    assert payload["pool_status"] == "warming"
                     if not wait:
-                        return None
+                        return payload
+                    assert payload["pool_status"] in {"warming", "busy"}, payload
                     assert time.monotonic() < deadline, "the real pool did not replenish"
                     time.sleep(1)
 
@@ -563,14 +563,19 @@ def test_measured_profile_real_http_rpc_runsc_lifecycle(monkeypatch) -> None:
                 assert foreign.status_code == 403, "tickets must remain scoped to the owner/session"
 
             claim("guest")
-            assert claim("developer", wait=False) is None, "a full pool must return warming without a 503"
+            full_pool = claim("developer", wait=False)
+            assert full_pool["pool_status"] == "busy"
+            assert full_pool["pool_reason"] == "sandbox_pool_runtime_limit"
+            assert not full_pool["runtime_available"]
             student_external_id = external_id(runtimes["student"])
-            assert write("student", "/api/v1/auth/session", method="DELETE").status_code == 204
+            release = write("student", "/api/v1/sandbox/restart", {"ticket": results["student"]["ticket"]})
+            assert release.status_code == 200 and release.json()["status"] == "restarted"
             eventually(lambda: probe.scalar(
                 "SELECT state FROM nlp_sandbox_runtime_instances WHERE id=:id",
                 id=runtimes["student"]["id"],
-            ) == "destroyed", "logout must destroy the user's assigned runtime")
+            ) == "destroyed", "releasing must free the assigned slot without signing out")
             assert _run_docker(["inspect", student_external_id], timeout=30).returncode != 0
+            assert clients["student"].get("/api/v1/auth/session").status_code == 200
             replacement = claim("developer")
             assert replacement["id"] != runtimes["student"]["id"]
             fresh = execute("developer", replacement["ticket"], "assert 'owner_marker' not in globals()\nprint('CLEAN_OK')")
@@ -589,12 +594,12 @@ def test_measured_profile_real_http_rpc_runsc_lifecycle(monkeypatch) -> None:
                 "ticket": fresh["ticket"], "source": "print('must not execute')",
             }).status_code == 403
             assert execute("developer", new_generation["ticket"], "print('RESET_OK')")["stdout"].strip() == "RESET_OK"
-            for role in ("developer", "teacher"):
+            for role in ("student", "developer", "teacher"):
                 assert write(role, "/api/v1/auth/session", method="DELETE").status_code == 204
             eventually(lambda: probe.scalar("SELECT COUNT(*) FROM nlp_sandbox_leases WHERE state='active'") == 0,
                        "all test-owned leases must be released")
             print("REAL_HTTP_RPC_RUNSC_LIFECYCLE_PASSED: mixed code, owner isolation, nonce fencing, "
-                  "management availability, full-pool backpressure, logout destroy/refill and reset", flush=True)
+                  "management availability, full-pool backpressure, release and reassignment, logout refill and reset", flush=True)
     except Exception:
         print(_redact_diagnostics(environment.diagnostics()))
         raise

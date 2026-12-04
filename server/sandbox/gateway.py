@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .contracts import SandboxScope
+from .contracts import SandboxCapacityError, SandboxScope, SandboxStartupError
 from .inmemory_runtime import InMemoryRuntime
 from .manager import WarmPoolManager
 from .service import sandbox_lifecycle_service
@@ -68,13 +68,21 @@ class SandboxGateway:
         manager = self._require_manager()
         lease = lease_payload["lease"]
         assert isinstance(lease, dict)
-        claim = await manager.claim(scope, lease_id=str(lease["id"]))
+        pool_status = "warming"
+        reason = None
+        try:
+            claim = await manager.claim(scope, lease_id=str(lease["id"]))
+        except SandboxCapacityError as error:
+            claim, pool_status, reason = None, "busy", error.code
+        except SandboxStartupError as error:
+            claim, pool_status, reason = None, "startup_failed", error.code
         if claim is None:
             return {
                 **lease_payload,
                 "runtime_available": False,
                 "runtime": None,
-                "pool_status": "warming",
+                "pool_status": pool_status,
+                **({"pool_reason": reason} if reason else {}),
                 "runtime_profile": runtime_profile,
             }
         ticket = self._ticket_signer.issue(

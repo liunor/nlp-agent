@@ -531,4 +531,17 @@ describe("TeacherBookEditor Markdown authoring", () => {
       })]),
     })));
   });
+
+  it("shows and triggers the distribute button only when onOpenDistribute is provided", async () => {
+    const view = render(<TeacherBookEditor workspaceId="workspace-1" />);
+    await screen.findByRole("textbox", { name: "教材正文 Markdown" });
+    expect(screen.queryByRole("button", { name: "下发教材到班级" })).not.toBeInTheDocument();
+
+    const onOpenDistribute = vi.fn();
+    view.rerender(<TeacherBookEditor workspaceId="workspace-1" onOpenDistribute={onOpenDistribute} />);
+    const button = screen.getByRole("button", { name: "下发教材到班级" });
+    expect(button).toBeVisible();
+    fireEvent.click(button);
+    expect(onOpenDistribute).toHaveBeenCalledTimes(1);
+  });
 });

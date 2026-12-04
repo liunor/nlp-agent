@@ -22,6 +22,7 @@ from core.learning import ExerciseState, LearningContext, LearningProgress, know
 from core.observability.reset_lock import runtime_reset_lock, runtime_write_transaction
 from core.user_settings import migrate_thinking_settings
 from gateway.analytics_time import localize_turn_time
+from gateway.book_distribution import build_workspace_distribution_plan, select_source_topics
 from gateway.contracts import (
     GatewayEvent,
     GatewayEventType,
@@ -1603,57 +1604,56 @@ class MySQLGatewayRepository:
             return value
         return json.loads(value) if value else {}
 
-    def get_teaching_catalog(self, workspace_id: str):
-        with self._engine.connect() as connection:
-            catalog = connection.execute(
-                text("SELECT revision,updated_at FROM nlp_course_catalogs WHERE workspace_id=:workspace_id"),
-                {"workspace_id": workspace_id},
-            ).mappings().first()
-            if catalog is None:
-                return {
+    def _read_teaching_catalog_in_connection(self, connection: Connection, workspace_id: str) -> dict[str, Any]:
+        catalog = connection.execute(
+            text("SELECT revision,updated_at FROM nlp_course_catalogs WHERE workspace_id=:workspace_id"),
+            {"workspace_id": workspace_id},
+        ).mappings().first()
+        if catalog is None:
+            return {
+                "workspace_id": workspace_id,
+                "revision": 0,
+                "updated_at": None,
+                "catalog": {
                     "workspace_id": workspace_id,
-                    "revision": 0,
-                    "updated_at": None,
-                    "catalog": {
-                        "workspace_id": workspace_id,
-                        "topics": [],
-                        "exercise_blueprints": [],
-                        "review_blueprints": [],
-                        "guided_blueprints": [],
-                    },
-                }
-            topic_rows = connection.execute(
-                text("SELECT id,name,description,status,sort_order FROM nlp_course_topics WHERE workspace_id=:workspace_id ORDER BY sort_order,id"),
-                {"workspace_id": workspace_id},
-            ).mappings().all()
-            point_rows = connection.execute(
-                text("SELECT id,topic_id,name,markdown,status,sort_order FROM nlp_knowledge_points WHERE workspace_id=:workspace_id ORDER BY sort_order,id"),
-                {"workspace_id": workspace_id},
-            ).mappings().all()
-            points_by_topic: dict[str, list[dict[str, Any]]] = {}
-            for point in point_rows:
-                points_by_topic.setdefault(str(point["topic_id"]), []).append(
-                    {
-                        "id": point["id"], "name": point["name"], "markdown": point["markdown"],
-                        "status": point["status"], "sort_order": point["sort_order"],
-                    }
-                )
-            topics = [
+                    "topics": [],
+                    "exercise_blueprints": [],
+                    "review_blueprints": [],
+                    "guided_blueprints": [],
+                },
+            }
+        topic_rows = connection.execute(
+            text("SELECT id,name,description,status,sort_order FROM nlp_course_topics WHERE workspace_id=:workspace_id ORDER BY sort_order,id"),
+            {"workspace_id": workspace_id},
+        ).mappings().all()
+        point_rows = connection.execute(
+            text("SELECT id,topic_id,name,markdown,status,sort_order FROM nlp_knowledge_points WHERE workspace_id=:workspace_id ORDER BY sort_order,id"),
+            {"workspace_id": workspace_id},
+        ).mappings().all()
+        points_by_topic: dict[str, list[dict[str, Any]]] = {}
+        for point in point_rows:
+            points_by_topic.setdefault(str(point["topic_id"]), []).append(
                 {
-                    "id": row["id"], "name": row["name"], "description": row["description"],
-                    # ``sort_order`` is persisted for deterministic storage
-                    # ordering, but it is not part of the public CourseTopic
-                    # contract.  Keep the transport shape aligned with the
-                    # SQLite repository and the strict teacher schemas.
-                    "status": row["status"],
-                    "knowledge_points": points_by_topic.get(str(row["id"]), []),
+                    "id": point["id"], "name": point["name"], "markdown": point["markdown"],
+                    "status": point["status"], "sort_order": point["sort_order"],
                 }
-                for row in topic_rows
-            ]
-            blueprint_rows = connection.execute(
-                text("SELECT kind,payload_json FROM nlp_teaching_blueprints WHERE workspace_id=:workspace_id ORDER BY id"),
-                {"workspace_id": workspace_id},
-            ).mappings().all()
+            )
+        topics = [
+            {
+                "id": row["id"], "name": row["name"], "description": row["description"],
+                # ``sort_order`` is persisted for deterministic storage
+                # ordering, but it is not part of the public CourseTopic
+                # contract.  Keep the transport shape aligned with the
+                # SQLite repository and the strict teacher schemas.
+                "status": row["status"],
+                "knowledge_points": points_by_topic.get(str(row["id"]), []),
+            }
+            for row in topic_rows
+        ]
+        blueprint_rows = connection.execute(
+            text("SELECT kind,payload_json FROM nlp_teaching_blueprints WHERE workspace_id=:workspace_id ORDER BY id"),
+            {"workspace_id": workspace_id},
+        ).mappings().all()
         blueprints = {"exercise": [], "review": [], "guided": []}
         for row in blueprint_rows:
             blueprint = self._json(row["payload_json"])
@@ -1672,48 +1672,56 @@ class MySQLGatewayRepository:
         }
         return {"workspace_id": workspace_id, "revision": int(catalog["revision"]), "updated_at": catalog["updated_at"], "catalog": value}
 
-    def update_teaching_catalog(self, workspace_id: str, catalog: dict[str, Any]):
+    def get_teaching_catalog(self, workspace_id: str):
+        with self._engine.connect() as connection:
+            return self._read_teaching_catalog_in_connection(connection, workspace_id)
+
+    def _write_teaching_catalog_in_connection(self, connection: Connection, workspace_id: str, catalog: dict[str, Any]) -> int:
         groups = {
             "exercise": list(catalog.get("exercise_blueprints", [])),
             "review": list(catalog.get("review_blueprints", [])),
             "guided": list(catalog.get("guided_blueprints", [])),
         }
+        self._ensure_workspace(connection, workspace_id)
+        row = connection.execute(
+            text("SELECT revision FROM nlp_course_catalogs WHERE workspace_id=:workspace_id FOR UPDATE"),
+            {"workspace_id": workspace_id},
+        ).mappings().first()
+        revision = int(row["revision"]) + 1 if row else 1
+        if row is None:
+            connection.execute(
+                text("INSERT INTO nlp_course_catalogs(workspace_id,revision) VALUES(:workspace_id,:revision)"),
+                {"workspace_id": workspace_id, "revision": revision},
+            )
+        else:
+            connection.execute(
+                text("UPDATE nlp_course_catalogs SET revision=:revision WHERE workspace_id=:workspace_id"),
+                {"workspace_id": workspace_id, "revision": revision},
+            )
+        connection.execute(text("DELETE FROM nlp_teaching_blueprints WHERE workspace_id=:workspace_id"), {"workspace_id": workspace_id})
+        connection.execute(text("DELETE FROM nlp_course_topics WHERE workspace_id=:workspace_id"), {"workspace_id": workspace_id})
+        for topic_order, topic in enumerate(catalog.get("topics", [])):
+            topic_id = str(topic["id"])
+            connection.execute(
+                text("INSERT INTO nlp_course_topics(id,workspace_id,name,description,status,sort_order) VALUES(:id,:workspace_id,:name,:description,:status,:sort_order)"),
+                {"id": topic_id, "workspace_id": workspace_id, "name": str(topic.get("name", "")), "description": str(topic.get("description", "")), "status": str(topic.get("status", "enabled")), "sort_order": int(topic.get("sort_order", topic_order))},
+            )
+            for point_order, point in enumerate(topic.get("knowledge_points", [])):
+                connection.execute(
+                    text("INSERT INTO nlp_knowledge_points(id,workspace_id,topic_id,name,markdown,status,sort_order) VALUES(:id,:workspace_id,:topic_id,:name,:markdown,:status,:sort_order)"),
+                    {"id": str(point["id"]), "workspace_id": workspace_id, "topic_id": topic_id, "name": str(point.get("name", "")), "markdown": str(point.get("markdown", "")), "status": str(point.get("status", "enabled")), "sort_order": int(point.get("sort_order", point_order))},
+                )
+        for kind, blueprints in groups.items():
+            for blueprint in blueprints:
+                connection.execute(
+                    text("INSERT INTO nlp_teaching_blueprints(id,workspace_id,kind,topic_id,knowledge_point_id,status,payload_json,revision) VALUES(:id,:workspace_id,:kind,:topic_id,:knowledge_point_id,:status,:payload_json,:revision)"),
+                    {"id": str(blueprint["id"]), "workspace_id": workspace_id, "kind": kind, "topic_id": str(blueprint["topic_id"]), "knowledge_point_id": blueprint.get("knowledge_point_id"), "status": str(blueprint.get("status", "draft")), "payload_json": json.dumps({**blueprint, "kind": kind}, ensure_ascii=False), "revision": int(blueprint.get("revision", 0))},
+                )
+        return revision
+
+    def update_teaching_catalog(self, workspace_id: str, catalog: dict[str, Any]):
         with self._runtime_begin() as connection:
-            self._ensure_workspace(connection, workspace_id)
-            row = connection.execute(
-                text("SELECT revision FROM nlp_course_catalogs WHERE workspace_id=:workspace_id FOR UPDATE"),
-                {"workspace_id": workspace_id},
-            ).mappings().first()
-            revision = int(row["revision"]) + 1 if row else 1
-            if row is None:
-                connection.execute(
-                    text("INSERT INTO nlp_course_catalogs(workspace_id,revision) VALUES(:workspace_id,:revision)"),
-                    {"workspace_id": workspace_id, "revision": revision},
-                )
-            else:
-                connection.execute(
-                    text("UPDATE nlp_course_catalogs SET revision=:revision WHERE workspace_id=:workspace_id"),
-                    {"workspace_id": workspace_id, "revision": revision},
-                )
-            connection.execute(text("DELETE FROM nlp_teaching_blueprints WHERE workspace_id=:workspace_id"), {"workspace_id": workspace_id})
-            connection.execute(text("DELETE FROM nlp_course_topics WHERE workspace_id=:workspace_id"), {"workspace_id": workspace_id})
-            for topic_order, topic in enumerate(catalog.get("topics", [])):
-                topic_id = str(topic["id"])
-                connection.execute(
-                    text("INSERT INTO nlp_course_topics(id,workspace_id,name,description,status,sort_order) VALUES(:id,:workspace_id,:name,:description,:status,:sort_order)"),
-                    {"id": topic_id, "workspace_id": workspace_id, "name": str(topic.get("name", "")), "description": str(topic.get("description", "")), "status": str(topic.get("status", "enabled")), "sort_order": int(topic.get("sort_order", topic_order))},
-                )
-                for point_order, point in enumerate(topic.get("knowledge_points", [])):
-                    connection.execute(
-                        text("INSERT INTO nlp_knowledge_points(id,workspace_id,topic_id,name,markdown,status,sort_order) VALUES(:id,:workspace_id,:topic_id,:name,:markdown,:status,:sort_order)"),
-                        {"id": str(point["id"]), "workspace_id": workspace_id, "topic_id": topic_id, "name": str(point.get("name", "")), "markdown": str(point.get("markdown", "")), "status": str(point.get("status", "enabled")), "sort_order": int(point.get("sort_order", point_order))},
-                    )
-            for kind, blueprints in groups.items():
-                for blueprint in blueprints:
-                    connection.execute(
-                        text("INSERT INTO nlp_teaching_blueprints(id,workspace_id,kind,topic_id,knowledge_point_id,status,payload_json,revision) VALUES(:id,:workspace_id,:kind,:topic_id,:knowledge_point_id,:status,:payload_json,:revision)"),
-                        {"id": str(blueprint["id"]), "workspace_id": workspace_id, "kind": kind, "topic_id": str(blueprint["topic_id"]), "knowledge_point_id": blueprint.get("knowledge_point_id"), "status": str(blueprint.get("status", "draft")), "payload_json": json.dumps({**blueprint, "kind": kind}, ensure_ascii=False), "revision": int(blueprint.get("revision", 0))},
-                    )
+            revision = self._write_teaching_catalog_in_connection(connection, workspace_id, catalog)
         result = self.get_teaching_catalog(workspace_id)
         result["revision"] = revision
         return result
@@ -2403,6 +2411,365 @@ class MySQLGatewayRepository:
 
     def select_guided_blueprint(self, *, workspace_id: str, topic_id: str):
         return next((item for item in self.get_teaching_catalog(workspace_id)["catalog"]["guided_blueprints"] if item.get("topic_id") == topic_id and item.get("status", "enabled") == "enabled"), None)
+
+    def list_classroom_book_targets(self) -> list[dict[str, Any]]:
+        """List all active classrooms with workspace and textbook summary counts."""
+        with self._engine.connect() as connection:
+            classrooms = connection.execute(
+                text(
+                    "SELECT c.id AS classroom_id,c.name AS classroom_name,c.workspace_id,"
+                    "COALESCE(w.name, c.workspace_id) AS workspace_name "
+                    "FROM nlp_classrooms c "
+                    "LEFT JOIN nlp_workspaces w ON w.id=c.workspace_id "
+                    "WHERE c.status='active' "
+                    "ORDER BY c.name,c.id"
+                )
+            ).mappings().all()
+            if not classrooms:
+                return []
+            classroom_ids = sorted({str(row["classroom_id"]) for row in classrooms})
+            workspace_ids = sorted({str(row["workspace_id"]) for row in classrooms})
+
+            teacher_rows = connection.execute(
+                text(
+                    "SELECT m.classroom_id,u.display_name,u.username "
+                    "FROM nlp_classroom_members m "
+                    "JOIN nlp_users u ON u.id=m.user_id "
+                    "WHERE m.classroom_id IN :classroom_ids "
+                    "AND m.member_role='teacher' AND m.status='active' "
+                    "AND u.status='active' AND u.deleted_at IS NULL "
+                    "ORDER BY u.display_name,u.username"
+                ).bindparams(bindparam("classroom_ids", expanding=True)),
+                {"classroom_ids": classroom_ids},
+            ).mappings().all()
+            teachers_by_classroom: dict[str, list[str]] = {}
+            for row in teacher_rows:
+                label = str(row["display_name"] or row["username"] or "").strip()
+                if label:
+                    teachers_by_classroom.setdefault(str(row["classroom_id"]), []).append(label)
+
+            topic_counts = {
+                str(row["workspace_id"]): int(row["cnt"])
+                for row in connection.execute(
+                    text(
+                        "SELECT workspace_id,COUNT(*) AS cnt FROM nlp_course_topics "
+                        "WHERE workspace_id IN :workspace_ids GROUP BY workspace_id"
+                    ).bindparams(bindparam("workspace_ids", expanding=True)),
+                    {"workspace_ids": workspace_ids},
+                ).mappings().all()
+            }
+            published_counts = {
+                str(row["workspace_id"]): int(row["cnt"])
+                for row in connection.execute(
+                    text(
+                        "SELECT workspace_id,COUNT(*) AS cnt FROM nlp_knowledge_pages "
+                        "WHERE workspace_id IN :workspace_ids AND published_markdown IS NOT NULL "
+                        "GROUP BY workspace_id"
+                    ).bindparams(bindparam("workspace_ids", expanding=True)),
+                    {"workspace_ids": workspace_ids},
+                ).mappings().all()
+            }
+        return [
+            {
+                "classroom_id": str(row["classroom_id"]),
+                "classroom_name": str(row["classroom_name"]),
+                "workspace_id": str(row["workspace_id"]),
+                "workspace_name": str(row["workspace_name"]),
+                "teacher_names": teachers_by_classroom.get(str(row["classroom_id"]), []),
+                "topic_count": topic_counts.get(str(row["workspace_id"]), 0),
+                "published_page_count": published_counts.get(str(row["workspace_id"]), 0),
+            }
+            for row in classrooms
+        ]
+
+    def distribute_teaching_book(
+        self,
+        *,
+        source_workspace_id: str,
+        target_workspaces: list[str],
+        topic_ids: list[str] | None = None,
+        mode: str = "merge",
+        source_scope: str = "published",
+        publish_immediately: bool = True,
+        include_blueprints: bool = False,
+        actor_user_id: str,
+    ) -> dict[str, dict[str, int]]:
+        """Atomically clone selected textbook topics, pages, assets, files, and blueprints."""
+        if mode not in {"merge", "replace"}:
+            raise ValueError("下发模式必须是 merge 或 replace")
+        if source_scope not in {"published", "draft"}:
+            raise ValueError("来源内容范围必须是 published 或 draft")
+        unique_targets = sorted({ws for ws in target_workspaces if ws})
+        if not unique_targets:
+            raise ValueError("请至少选择一个目标班级")
+        if source_workspace_id in unique_targets:
+            raise ValueError("目标班级与当前来源属于同一个工作区，无需重复下发")
+
+        with self._runtime_begin() as connection:
+            source_catalog = self._read_teaching_catalog_in_connection(
+                connection, source_workspace_id
+            )["catalog"]
+            source_page_rows = connection.execute(
+                text(
+                    "SELECT workspace_id,knowledge_point_id,draft_markdown,published_markdown,"
+                    "revision,published_revision,updated_at FROM nlp_knowledge_pages "
+                    "WHERE workspace_id=:workspace_id"
+                ),
+                {"workspace_id": source_workspace_id},
+            ).mappings().all()
+            source_pages_by_point = {
+                str(row["knowledge_point_id"]): dict(row) for row in source_page_rows
+            }
+            selected_topics = select_source_topics(
+                source_catalog,
+                source_pages_by_point,
+                topic_ids=topic_ids,
+                source_scope=source_scope,  # type: ignore[arg-type]
+            )
+            source_asset_rows = connection.execute(
+                text(
+                    "SELECT asset_path,media_type,draft_content,published_content,sha256 "
+                    "FROM nlp_knowledge_book_assets WHERE workspace_id=:workspace_id"
+                ),
+                {"workspace_id": source_workspace_id},
+            ).mappings().all()
+            source_assets_by_path = {
+                str(row["asset_path"]): dict(row) for row in source_asset_rows
+            }
+            source_file_rows = connection.execute(
+                text(
+                    "SELECT id,knowledge_point_id,original_name,display_name,media_type,"
+                    "content,sha256,created_by FROM nlp_knowledge_book_files "
+                    "WHERE workspace_id=:workspace_id"
+                ),
+                {"workspace_id": source_workspace_id},
+            ).mappings().all()
+            source_files_by_id = {
+                str(row["id"]).lower(): dict(row) for row in source_file_rows
+            }
+            ref_state = "published" if source_scope == "published" else "draft"
+            ref_rows = connection.execute(
+                text(
+                    "SELECT knowledge_point_id,file_id FROM nlp_knowledge_book_file_refs "
+                    "WHERE workspace_id=:workspace_id AND state=:state "
+                    "ORDER BY sort_order,file_id"
+                ),
+                {"workspace_id": source_workspace_id, "state": ref_state},
+            ).mappings().all()
+            source_file_refs_by_point: dict[str, list[str]] = {}
+            for row in ref_rows:
+                source_file_refs_by_point.setdefault(
+                    str(row["knowledge_point_id"]), []
+                ).append(str(row["file_id"]))
+
+            summaries: dict[str, dict[str, int]] = {}
+            now = _now()
+            for target_ws in unique_targets:
+                self._ensure_workspace(connection, target_ws)
+                connection.execute(
+                    text(
+                        "SELECT revision FROM nlp_course_catalogs "
+                        "WHERE workspace_id=:workspace_id FOR UPDATE"
+                    ),
+                    {"workspace_id": target_ws},
+                ).first()
+                target_catalog = self._read_teaching_catalog_in_connection(
+                    connection, target_ws
+                )["catalog"]
+                plan = build_workspace_distribution_plan(
+                    source_workspace_id=source_workspace_id,
+                    target_workspace_id=target_ws,
+                    selected_topics=selected_topics,
+                    source_catalog=source_catalog,
+                    source_assets_by_path=source_assets_by_path,
+                    source_files_by_id=source_files_by_id,
+                    source_file_refs_by_point=source_file_refs_by_point,
+                    target_catalog=target_catalog,
+                    mode=mode,  # type: ignore[arg-type]
+                    source_scope=source_scope,  # type: ignore[arg-type]
+                    publish_immediately=publish_immediately,
+                    include_blueprints=include_blueprints,
+                    actor_user_id=actor_user_id,
+                )
+                if mode == "replace":
+                    for table in (
+                        "nlp_knowledge_book_file_refs",
+                        "nlp_knowledge_book_files",
+                        "nlp_knowledge_book_assets",
+                        "nlp_knowledge_pages",
+                    ):
+                        connection.execute(
+                            text(f"DELETE FROM {table} WHERE workspace_id=:workspace_id"),
+                            {"workspace_id": target_ws},
+                        )
+
+                self._write_teaching_catalog_in_connection(
+                    connection, target_ws, plan.next_catalog
+                )
+
+                for file_item in plan.file_writes:
+                    file_bytes = bytes(file_item["content"])
+                    connection.execute(
+                        text(
+                            """INSERT INTO nlp_knowledge_book_files(
+                                id,workspace_id,knowledge_point_id,original_name,display_name,
+                                media_type,content,size_bytes,sha256,created_by,created_at,updated_at
+                            ) VALUES(:id,:workspace_id,:knowledge_point_id,:original_name,:display_name,
+                                :media_type,:content,:size_bytes,:sha256,:created_by,:created_at,:updated_at)
+                            ON DUPLICATE KEY UPDATE
+                                workspace_id=VALUES(workspace_id),
+                                knowledge_point_id=VALUES(knowledge_point_id),
+                                original_name=VALUES(original_name),
+                                display_name=VALUES(display_name),
+                                media_type=VALUES(media_type),
+                                content=VALUES(content),
+                                size_bytes=VALUES(size_bytes),
+                                sha256=VALUES(sha256),
+                                updated_at=VALUES(updated_at)"""
+                        ),
+                        {
+                            "id": str(file_item["id"]),
+                            "workspace_id": target_ws,
+                            "knowledge_point_id": str(file_item["knowledge_point_id"]),
+                            "original_name": str(file_item["original_name"]),
+                            "display_name": str(file_item["display_name"]),
+                            "media_type": str(file_item["media_type"]),
+                            "content": file_bytes,
+                            "size_bytes": len(file_bytes),
+                            "sha256": str(file_item["sha256"]),
+                            "created_by": str(file_item["created_by"]),
+                            "created_at": now,
+                            "updated_at": now,
+                        },
+                    )
+
+                for asset_item in plan.asset_writes:
+                    asset_bytes = bytes(asset_item["content"])
+                    if asset_item["publish"]:
+                        connection.execute(
+                            text(
+                                """INSERT INTO nlp_knowledge_book_assets(
+                                    workspace_id,asset_path,media_type,draft_content,
+                                    published_content,size_bytes,sha256
+                                ) VALUES(:workspace_id,:asset_path,:media_type,:draft_content,
+                                    :published_content,:size_bytes,:sha256)
+                                ON DUPLICATE KEY UPDATE
+                                    media_type=VALUES(media_type),
+                                    draft_content=VALUES(draft_content),
+                                    published_content=VALUES(published_content),
+                                    size_bytes=VALUES(size_bytes),
+                                    sha256=VALUES(sha256),
+                                    updated_at=UTC_TIMESTAMP(6)"""
+                            ),
+                            {
+                                "workspace_id": target_ws,
+                                "asset_path": str(asset_item["asset_path"]),
+                                "media_type": str(asset_item["media_type"]),
+                                "draft_content": asset_bytes,
+                                "published_content": asset_bytes,
+                                "size_bytes": len(asset_bytes),
+                                "sha256": str(asset_item["sha256"]),
+                            },
+                        )
+                    else:
+                        connection.execute(
+                            text(
+                                """INSERT INTO nlp_knowledge_book_assets(
+                                    workspace_id,asset_path,media_type,draft_content,
+                                    size_bytes,sha256
+                                ) VALUES(:workspace_id,:asset_path,:media_type,:draft_content,
+                                    :size_bytes,:sha256)
+                                ON DUPLICATE KEY UPDATE
+                                    media_type=VALUES(media_type),
+                                    draft_content=VALUES(draft_content),
+                                    size_bytes=VALUES(size_bytes),
+                                    sha256=VALUES(sha256),
+                                    updated_at=UTC_TIMESTAMP(6)"""
+                            ),
+                            {
+                                "workspace_id": target_ws,
+                                "asset_path": str(asset_item["asset_path"]),
+                                "media_type": str(asset_item["media_type"]),
+                                "draft_content": asset_bytes,
+                                "size_bytes": len(asset_bytes),
+                                "sha256": str(asset_item["sha256"]),
+                            },
+                        )
+
+                for page_item in plan.page_writes:
+                    point_id = str(page_item["knowledge_point_id"])
+                    markdown = str(page_item["markdown"])
+                    publish_flag = bool(page_item["publish"])
+                    existing_page = connection.execute(
+                        text(
+                            "SELECT revision FROM nlp_knowledge_pages "
+                            "WHERE workspace_id=:workspace_id AND knowledge_point_id=:knowledge_point_id FOR UPDATE"
+                        ),
+                        {"workspace_id": target_ws, "knowledge_point_id": point_id},
+                    ).mappings().first()
+                    if existing_page is None:
+                        connection.execute(
+                            text(
+                                "INSERT INTO nlp_knowledge_pages("
+                                "id,workspace_id,knowledge_point_id,draft_markdown,"
+                                "published_markdown,revision,published_revision) "
+                                "VALUES(:id,:workspace_id,:knowledge_point_id,:draft_markdown,"
+                                ":published_markdown,:revision,:published_revision)"
+                            ),
+                            {
+                                "id": str(uuid.uuid4()),
+                                "workspace_id": target_ws,
+                                "knowledge_point_id": point_id,
+                                "draft_markdown": markdown,
+                                "published_markdown": markdown if publish_flag else None,
+                                "revision": 1,
+                                "published_revision": 1 if publish_flag else None,
+                            },
+                        )
+                    else:
+                        next_rev = int(existing_page["revision"]) + 1
+                        if publish_flag:
+                            connection.execute(
+                                text(
+                                    "UPDATE nlp_knowledge_pages SET draft_markdown=:draft_markdown,"
+                                    "published_markdown=:published_markdown,revision=:revision,"
+                                    "published_revision=:published_revision,updated_at=UTC_TIMESTAMP(6) "
+                                    "WHERE workspace_id=:workspace_id AND knowledge_point_id=:knowledge_point_id"
+                                ),
+                                {
+                                    "draft_markdown": markdown,
+                                    "published_markdown": markdown,
+                                    "revision": next_rev,
+                                    "published_revision": next_rev,
+                                    "workspace_id": target_ws,
+                                    "knowledge_point_id": point_id,
+                                },
+                            )
+                        else:
+                            connection.execute(
+                                text(
+                                    "UPDATE nlp_knowledge_pages SET draft_markdown=:draft_markdown,"
+                                    "revision=:revision,updated_at=UTC_TIMESTAMP(6) "
+                                    "WHERE workspace_id=:workspace_id AND knowledge_point_id=:knowledge_point_id"
+                                ),
+                                {
+                                    "draft_markdown": markdown,
+                                    "revision": next_rev,
+                                    "workspace_id": target_ws,
+                                    "knowledge_point_id": point_id,
+                                },
+                            )
+                    file_ids = list(page_item["file_ids"])
+                    self._replace_knowledge_book_file_refs_in_transaction(
+                        connection, target_ws, point_id, "draft", file_ids
+                    )
+                    if publish_flag:
+                        self._replace_knowledge_book_file_refs_in_transaction(
+                            connection, target_ws, point_id, "published", file_ids
+                        )
+
+                summaries[target_ws] = plan.summary
+        return summaries
 
     def close(self) -> None:
         if self.quota_service is not None:

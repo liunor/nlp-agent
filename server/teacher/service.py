@@ -57,6 +57,7 @@ from server.teacher.models import (
     UpdateTeacherCatalog,
     UpdateTeachingGoals,
     PublishTeacherBookPage,
+    DistributeTeacherBookRequest,
 )
 from server.teacher.content import normalize_teacher_markdown
 from server.teacher.archive import parse_teacher_book_archive
@@ -80,6 +81,168 @@ class TeacherService:
             permission,
             workspace_id=workspace_id,
         )
+
+    @staticmethod
+    def require_admin_distributor(
+        principal: AuthenticatedPrincipal,
+        workspace_id: str,
+    ) -> None:
+        TeacherService.require_teacher(principal, workspace_id)
+        if not principal.is_admin:
+            raise AccessDeniedError("仅管理员或开发者可以将教材下发到班级")
+
+    async def _resolve_classroom_targets(
+        self,
+        principal: AuthenticatedPrincipal,
+        gateway: Any,
+        *,
+        classrooms_fallback: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        targets = await gateway.list_classroom_book_targets(principal)
+        if targets is not None:
+            return targets
+        resolved: list[dict[str, Any]] = []
+        cache_counts: dict[str, tuple[int, int]] = {}
+        for item in classrooms_fallback or []:
+            ws_id = str(item["workspace_id"])
+            if ws_id not in cache_counts:
+                cat = await asyncio.to_thread(gateway.repository.get_teaching_catalog, ws_id)
+                pages = await asyncio.to_thread(gateway.repository.list_knowledge_pages, ws_id)
+                cache_counts[ws_id] = (
+                    len(cat["catalog"].get("topics", [])),
+                    sum(1 for page in pages if page.get("published_markdown") is not None),
+                )
+            topic_count, published_page_count = cache_counts[ws_id]
+            resolved.append(
+                {
+                    "classroom_id": str(item["classroom_id"]),
+                    "classroom_name": str(item["classroom_name"]),
+                    "workspace_id": ws_id,
+                    "workspace_name": str(item.get("workspace_name") or ws_id),
+                    "teacher_names": list(item.get("teacher_names") or []),
+                    "topic_count": topic_count,
+                    "published_page_count": published_page_count,
+                }
+            )
+        return resolved
+
+    async def distribute_book_targets(
+        self,
+        principal: AuthenticatedPrincipal,
+        gateway: Any,
+        workspace_id: str,
+        *,
+        classrooms_fallback: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        self.require_admin_distributor(principal, workspace_id)
+        catalog = TeacherCatalog.model_validate(
+            (await gateway.get_teaching_catalog(principal, workspace_id))["catalog"]
+        )
+        pages = {
+            str(row["knowledge_point_id"]): row
+            for row in await gateway.list_knowledge_pages(principal, workspace_id)
+        }
+        topics = [
+            {
+                "id": topic.id,
+                "name": topic.name,
+                "status": topic.status,
+                "total_points": sum(1 for pt in topic.knowledge_points if pt.status == "enabled"),
+                "published_points": sum(
+                    1
+                    for pt in topic.knowledge_points
+                    if pt.status == "enabled"
+                    and (row := pages.get(pt.id)) is not None
+                    and row.get("published_markdown") is not None
+                    and str(row["published_markdown"]).strip()
+                ),
+            }
+            for topic in catalog.topics
+        ]
+        raw_classrooms = await self._resolve_classroom_targets(
+            principal, gateway, classrooms_fallback=classrooms_fallback
+        )
+        return {
+            "source_workspace_id": workspace_id,
+            "topics": topics,
+            "blueprint_counts": {
+                "exercise": len(catalog.exercise_blueprints),
+                "review": len(catalog.review_blueprints),
+                "guided": len(catalog.guided_blueprints),
+            },
+            "classrooms": [
+                {
+                    **item,
+                    "is_same_workspace": str(item["workspace_id"]) == workspace_id,
+                }
+                for item in raw_classrooms
+            ],
+        }
+
+    async def distribute_teacher_book(
+        self,
+        principal: AuthenticatedPrincipal,
+        gateway: Any,
+        workspace_id: str,
+        body: DistributeTeacherBookRequest,
+        *,
+        classrooms_fallback: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        self.require_admin_distributor(principal, workspace_id)
+        classrooms = await self._resolve_classroom_targets(
+            principal, gateway, classrooms_fallback=classrooms_fallback
+        )
+        classroom_by_id = {str(item["classroom_id"]): item for item in classrooms}
+        grouped_workspaces: dict[str, dict[str, list[str]]] = {}
+        seen_cids: set[str] = set()
+        for raw_cid in body.classroom_ids:
+            cid = str(raw_cid)
+            if cid in seen_cids:
+                continue
+            seen_cids.add(cid)
+            target = classroom_by_id.get(cid)
+            if target is None:
+                raise ValueError(f"未找到目标班级：{cid}")
+            target_ws = str(target["workspace_id"])
+            if target_ws == workspace_id:
+                raise ValueError(
+                    f"班级“{target['classroom_name']}”与当前来源属于同一工作区，无需重复下发"
+                )
+            bucket = grouped_workspaces.setdefault(
+                target_ws, {"classroom_ids": [], "classroom_names": []}
+            )
+            bucket["classroom_ids"].append(cid)
+            bucket["classroom_names"].append(str(target["classroom_name"]))
+
+        if not grouped_workspaces:
+            raise ValueError("请至少选择一个目标班级")
+
+        summaries = await gateway.distribute_teaching_book(
+            principal,
+            source_workspace_id=workspace_id,
+            target_workspaces=list(grouped_workspaces.keys()),
+            topic_ids=body.topic_ids,
+            mode=body.mode,
+            source_scope=body.source_scope,
+            publish_immediately=body.publish_immediately,
+            include_blueprints=body.include_blueprints,
+        )
+        return {
+            "source_workspace_id": workspace_id,
+            "mode": body.mode,
+            "source_scope": body.source_scope,
+            "publish_immediately": body.publish_immediately,
+            "include_blueprints": body.include_blueprints,
+            "targets": [
+                {
+                    "workspace_id": target_ws,
+                    "classroom_ids": meta["classroom_ids"],
+                    "classroom_names": meta["classroom_names"],
+                    **summaries[target_ws],
+                }
+                for target_ws, meta in grouped_workspaces.items()
+            ],
+        }
 
     async def goals(self, principal: AuthenticatedPrincipal, gateway: Any, workspace_id: str) -> dict[str, Any]:
         self.require_teacher(principal, workspace_id)

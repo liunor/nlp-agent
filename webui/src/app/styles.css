@@ -4769,7 +4769,7 @@ button { color: inherit; }
 .file-document-tabs .tool-dock-tab { max-width:190px; }.file-document-tabs .tool-dock-tab > button:first-child { flex:1; }.file-document-tabs .tool-dock-tab > button:last-child { flex:0 0 25px; }
 .file-document-tabs .tool-dock-tab svg { flex-shrink:0; }.file-document-tabs .tool-dock-tab > button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
 .files-view { display:flex; flex:1; flex-direction:column; min-height:0; min-width:0; }.files-view[hidden],.file-reader-pane[hidden] { display:none; }
-.file-reader-pane { min-width:0; min-height:0; flex:1; overflow:auto; }.file-document-workspace { min-height:0; }.file-document-workspace > .files-panel-list { max-height:130px; flex-shrink:0; }
+.file-reader-pane { display:flex; flex-direction:column; min-width:0; min-height:0; flex:1; overflow:auto; }.file-document-workspace { min-height:0; }.file-document-workspace > .files-panel-list { max-height:130px; flex-shrink:0; }
 @media (max-width:640px) { .composer-attachments { padding:10px 10px 6px; gap:8px; }.attachment-card { flex-basis:152px; }.file-document-tabs .tool-dock-tab { max-width:160px; } }
 /* --- Unread Red Badges & Floating File Toast --- */
 .unread-red-badge {
@@ -4975,8 +4975,10 @@ button { color: inherit; }
 .office-file-canvas, .office-renderer-mount { width: 100%; min-width: 0; min-height: 480px; height: 65vh; flex: 1 1 auto; overflow: hidden; background: #fff; color: #18181b; }
 .office-file-canvas[hidden] { display: none; }
 .docx-file-frame { display: block; width: 100%; min-height: 480px; height: 65vh; flex: 1 1 auto; border: 0; background: #fff; }
+.file-pdf-frame { display: block; width: 100%; min-height: 0; flex: 1 1 420px; border: 0; background: #fff; }
 .local-file-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; color: var(--muted); font-size: 11px; }
 .file-reader-mode { align-self: flex-start; margin: 6px 10px; }
+.files-panel-preview-header .file-reader-mode { align-self: center; margin: 0 0 0 auto; }
 
 .files-unified-header { flex: 0 0 auto; min-width: 0; }
 .files-unified-header .files-navigation-toolbar { flex-wrap: nowrap; min-height: 40px; gap: 8px; overflow-x: auto; }
@@ -4987,7 +4989,8 @@ button { color: inherit; }
 .file-import-toolbar { display: flex; min-width: 0; align-items: center; gap: 8px; }
 .file-import-toolbar .file-document-tabs { flex: 1 1 auto; min-width: 0; width: auto; min-height: 36px; padding: 0; border: 0; background: transparent; overflow-x: auto; }
 .file-import-toolbar .files-panel-actions { margin-left: auto; }
-.file-import-toolbar .files-panel-actions button { height: 28px; padding: 0 7px; font-size: 11px; }
+.file-import-toolbar .files-panel-actions button { height: 28px; padding: 0 7px; font-size: 11px; white-space: nowrap; }
+.file-import-toolbar .files-panel-actions button.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .tool-dock.resizing iframe, .tool-dock.resizing-panels iframe { pointer-events: none; }
 
 .files-unified-header ~ .files-view .files-panel-preview-header { display: none; }
@@ -5033,3 +5036,299 @@ button { color: inherit; }
 .storage-name-dialog footer button { display:inline-flex; align-items:center; justify-content:center; gap:5px; height:34px; padding:0 14px; border:1px solid var(--border); border-radius:7px; background:var(--bg); color:var(--fg); cursor:pointer; font-size:12px; }
 .storage-name-dialog footer .storage-name-confirm { background:var(--accent); color:white; border-color:var(--accent); }
 .storage-name-dialog button:disabled { opacity:.5; cursor:default; }
+
+/* --- Admin Knowledge Book Distribution Modal --- */
+.teacher-book-distribute {
+  border-color: #c8bff3 !important;
+  background: #f5f3ff !important;
+  color: #5547b6 !important;
+  font-weight: 500;
+}
+.teacher-book-distribute:hover {
+  border-color: #9e91ea !important;
+  background: #ebe6ff !important;
+  color: #4336a3 !important;
+}
+.teacher-distribute-modal {
+  width: 100%;
+  max-width: 780px;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border-radius: 16px;
+  box-shadow: 0 20px 45px rgba(15, 23, 42, 0.2);
+  border: 1px solid #e2e5ec;
+  overflow: hidden;
+}
+.teacher-distribute-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 18px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.teacher-distribute-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 40px 16px;
+  color: #64748b;
+  font-size: 13px;
+}
+.teacher-distribute-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.teacher-distribute-banner.warning { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; }
+.teacher-distribute-banner.error { background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; }
+.teacher-distribute-banner.info { background: #eff6ff; border: 1px solid #bfdbfe; color: #1d4ed8; }
+.teacher-distribute-result {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid #bbf7d0;
+  background: #f0fdf4;
+  color: #166534;
+  font-size: 12px;
+}
+.teacher-distribute-result-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 8px;
+}
+.teacher-distribute-result ul {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.teacher-distribute-result li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.teacher-distribute-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  background: #fcfcfd;
+}
+.teacher-distribute-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.teacher-distribute-section-head strong {
+  display: block;
+  font-size: 13px;
+  color: #1e293b;
+}
+.teacher-distribute-section-head small {
+  color: #64748b;
+  font-size: 11px;
+}
+.teacher-distribute-quick-actions {
+  display: flex;
+  gap: 6px;
+}
+.teacher-distribute-quick-actions button {
+  padding: 4px 10px;
+  border: 1px solid #d1d5db;
+  border-radius: 6px;
+  background: #fff;
+  color: #374151;
+  font-size: 11px;
+  cursor: pointer;
+}
+.teacher-distribute-quick-actions button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.teacher-distribute-topic-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px;
+}
+.teacher-distribute-check-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid #e2e8f0;
+  border-radius: 9px;
+  background: #fff;
+  cursor: pointer;
+  font-size: 12px;
+}
+.teacher-distribute-check-card.selected {
+  border-color: #8b7ee8;
+  background: #f6f4ff;
+}
+.teacher-distribute-check-card.disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  background: #f8fafc;
+}
+.teacher-distribute-check-card strong {
+  display: block;
+  color: #1e293b;
+  font-size: 12px;
+}
+.teacher-distribute-check-card small {
+  color: #64748b;
+  font-size: 11px;
+}
+.teacher-distribute-options-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed #e2e8f0;
+  font-size: 12px;
+  color: #334155;
+}
+.teacher-distribute-options-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+.teacher-distribute-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+.teacher-distribute-mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #fff;
+  cursor: pointer;
+}
+.teacher-distribute-mode-card.active {
+  border-color: #7c6ee4;
+  background: #f6f4ff;
+}
+.teacher-distribute-mode-card.danger.active {
+  border-color: #f87171;
+  background: #fef2f2;
+}
+.teacher-distribute-mode-card strong {
+  display: block;
+  font-size: 12px;
+  color: #1e293b;
+}
+.teacher-distribute-mode-card p {
+  margin: 4px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #64748b;
+}
+.teacher-distribute-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  background: #fff;
+  color: #64748b;
+}
+.teacher-distribute-search input {
+  border: 0;
+  outline: none;
+  flex: 1;
+  font-size: 12px;
+  background: transparent;
+  color: #1e293b;
+}
+.teacher-distribute-classroom-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.teacher-distribute-classroom-info {
+  flex: 1;
+  min-width: 0;
+}
+.teacher-distribute-classroom-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.teacher-distribute-classroom-top strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.teacher-distribute-classroom-top span {
+  font-size: 11px;
+  color: #475569;
+  white-space: nowrap;
+}
+.teacher-distribute-hint,
+.teacher-distribute-empty {
+  margin: 0;
+  font-size: 12px;
+  color: #92400e;
+}
+.teacher-distribute-empty {
+  color: #64748b;
+}
+.teacher-distribute-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 14px 22px;
+  border-top: 1px solid #edf0f5;
+  background: #fafbff;
+}
+.teacher-distribute-cancel {
+  padding: 8px 16px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  background: #fff;
+  color: #374151;
+  font-size: 13px;
+  cursor: pointer;
+}
+.teacher-distribute-submit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: #6758c9;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.teacher-distribute-submit:hover:not(:disabled) { background: #5547b6; }
+.teacher-distribute-submit.danger { background: #dc2626; }
+.teacher-distribute-submit.danger:hover:not(:disabled) { background: #b91c1c; }
+.teacher-distribute-submit:disabled,
+.teacher-distribute-cancel:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

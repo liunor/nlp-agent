@@ -24,6 +24,7 @@ export function LearningImportPanel({ toolbarContainer, userId, workspaceId, pre
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
   const [pendingImports, setPendingImports] = useState(0);
+  const [textViewDocs, setTextViewDocs] = useState<Record<string, boolean>>({});
   const inputRef = useRef<HTMLInputElement>(null);
   const filesRef = useRef(files);
   const dragDepth = useRef(0);
@@ -52,6 +53,12 @@ export function LearningImportPanel({ toolbarContainer, userId, workspaceId, pre
     const index = documents.findIndex(item => item.id === id);
     const next = documents.filter(item => item.id !== id);
     setDocuments(next);
+    setTextViewDocs(current => {
+      if (!(id in current)) return current;
+      const copy = { ...current };
+      delete copy[id];
+      return copy;
+    });
     if (activeId === id) setActiveId(next[Math.min(index, next.length - 1)]?.id ?? null);
   };
   const reorder = (source: string, target: string) => setDocuments(current => {
@@ -106,14 +113,42 @@ export function LearningImportPanel({ toolbarContainer, userId, workspaceId, pre
   const onInputChange = (event: ChangeEvent<HTMLInputElement>) => { void importFiles(event.target.files ?? []); event.target.value = ""; };
   const sortedFiles = useMemo(() => [...files].sort((a,b) => b.importedAt - a.importedAt), [files]);
   const activeDocument = documents.find(doc => doc.id === activeId);
+  const activeIsStoragePdf =
+    activeDocument?.kind === "remote" &&
+    activeDocument.request.source === "storage" &&
+    visualFileKind(activeDocument.request.name, activeDocument.request.mediaType) === "pdf";
+  const activeTextMode = activeIsStoragePdf ? Boolean(textViewDocs[activeDocument.id]) : false;
+  const toggleActiveTextMode = () => {
+    if (!activeIsStoragePdf) return;
+    setTextViewDocs(current => ({ ...current, [activeDocument.id]: !current[activeDocument.id] }));
+  };
   const downloadUrl = activeDocument?.kind === "remote" ? (activeDocument.request.source === "storage" ? storageFileDownloadUrl(activeDocument.request.id, activeDocument.request.workspaceId) : activeDocument.request.url) : null;
   const canClearLocal = pendingImports > 0 || files.length > 0 || documents.some(doc => doc.kind === "local");
+  const toolbarActions = <>
+    <div className="files-panel-actions">
+      {activeIsStoragePdf && (
+        <button
+          type="button"
+          className={activeTextMode ? "active" : undefined}
+          aria-pressed={activeTextMode}
+          title={activeTextMode ? "查看原始 PDF 页面" : "提取并阅读 PDF 页面文字"}
+          onClick={toggleActiveTextMode}
+        >
+          {activeTextMode ? "查看原始页面" : "页面文字"}
+        </button>
+      )}
+      {downloadUrl && <a href={downloadUrl} download>下载</a>}
+      <button type="button" onClick={() => inputRef.current?.click()}><FileUp size={15} />导入</button>
+      {canClearLocal && <button type="button" className="danger" onClick={clearAll}><Trash2 size={15} />清空</button>}
+    </div>
+    <input ref={inputRef} type="file" multiple accept={ACCEPT_ATTRIBUTE} aria-label="选择本地文件" onChange={onInputChange} />
+  </>;
   return <section className={["files-panel file-document-workspace", dragging && "dragging"].filter(Boolean).join(" ")} aria-label="文件工具"
     onDragEnter={event => { if (event.dataTransfer?.types?.length && !event.dataTransfer.types.includes("Files")) return; event.preventDefault(); dragDepth.current++; setDragging(true); }}
     onDragOver={event => event.preventDefault()}
     onDragLeave={event => { event.preventDefault(); dragDepth.current = Math.max(0, dragDepth.current-1); if (!dragDepth.current) setDragging(false); }}
     onDragEnd={() => { dragDepth.current = 0; setDragging(false); }} onDrop={onDrop}>
-    {toolbarContainer ? createPortal(<div className="file-import-toolbar">{documents.length > 0 && <DocumentTabs documents={documents} activeId={activeId} prefix={prefix} onSelect={setActiveId} onClose={closeDocument} onReorder={reorder} />}<div className="files-panel-actions">{downloadUrl && <a href={downloadUrl} download>下载</a>}<button type="button" onClick={() => inputRef.current?.click()}><FileUp size={15} />导入</button>{canClearLocal && <button type="button" className="danger" onClick={clearAll}><Trash2 size={15} />清空</button>}</div><input ref={inputRef} type="file" multiple accept={ACCEPT_ATTRIBUTE} aria-label="选择本地文件" onChange={onInputChange} /></div>, toolbarContainer) : <header className="file-import-toolbar"><div className="files-panel-actions">{downloadUrl && <a href={downloadUrl} download>下载</a>}<button type="button" onClick={() => inputRef.current?.click()}><FileUp size={15} />导入</button>{canClearLocal && <button type="button" className="danger" onClick={clearAll}><Trash2 size={15} />清空</button>}</div><input ref={inputRef} type="file" multiple accept={ACCEPT_ATTRIBUTE} aria-label="选择本地文件" onChange={onInputChange} /></header>}
+    {toolbarContainer ? createPortal(<div className="file-import-toolbar">{documents.length > 0 && <DocumentTabs documents={documents} activeId={activeId} prefix={prefix} onSelect={setActiveId} onClose={closeDocument} onReorder={reorder} />}{toolbarActions}</div>, toolbarContainer) : <header className="file-import-toolbar">{toolbarActions}</header>}
 
     {error && <div className="files-panel-error" role="alert">{error}<button type="button" aria-label="关闭提示" onClick={() => setError("")}><X size={14} /></button></div>}
     {sortedFiles.length > 0 && <ul className="files-panel-list" aria-label="已导入文件">{sortedFiles.map(file => {
@@ -126,7 +161,7 @@ export function LearningImportPanel({ toolbarContainer, userId, workspaceId, pre
     {documents.length > 0 ? <>
       {!toolbarContainer && <DocumentTabs documents={documents} activeId={activeId} prefix={prefix} onSelect={setActiveId} onClose={closeDocument} onReorder={reorder} />}
       {documents.map(doc => <div key={doc.id} className="file-reader-pane" id={`${prefix}-panel-${doc.id}`} role="tabpanel" aria-labelledby={`${prefix}-tab-${doc.id}`} hidden={activeId !== doc.id}>
-        {doc.kind === "remote" ? <RemoteDocumentPreview request={doc.request} onClose={() => closeDocument(doc.id)} /> : doc.kind === "local" ? <LocalFileReader file={doc.file} onClose={() => closeDocument(doc.id)} /> : <ImportedDocumentPreview file={doc.file} />}
+        {doc.kind === "remote" ? <RemoteDocumentPreview request={doc.request} textMode={Boolean(textViewDocs[doc.id])} onClose={() => closeDocument(doc.id)} /> : doc.kind === "local" ? <LocalFileReader file={doc.file} onClose={() => closeDocument(doc.id)} /> : <ImportedDocumentPreview file={doc.file} />}
       </div>)}
     </> : <button className="files-panel-dropzone" type="button" onClick={() => inputRef.current?.click()}><span><FileUp size={22} /></span><strong>导入学习文档</strong><p>选择或拖入文件</p></button>}
   </section>;

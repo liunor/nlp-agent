@@ -165,7 +165,8 @@ def test_docker_timeout_reaps_cli_without_waiting_on_inherited_pipes() -> None:
     asyncio.run(exercise())
 
 
-def test_managed_runtime_listing_preserves_full_container_ids() -> None:
+@pytest.mark.parametrize("stopped_only", [False, True])
+def test_managed_runtime_listing_preserves_full_container_ids(stopped_only) -> None:
     from server.sandbox.docker_runtime import DockerRuntimeAdapter, DockerRuntimeConfig
 
     adapter = DockerRuntimeAdapter(DockerRuntimeConfig(image="registry.example/nova@sha256:" + "1" * 64))
@@ -176,16 +177,19 @@ def test_managed_runtime_listing_preserves_full_container_ids() -> None:
             process.returncode = 0
             process.communicate.return_value = (b"full-container-id\n", b"")
             spawn.return_value = process
-            ids = await adapter.managed_runtime_ids()
+            ids = await (adapter.stopped_runtime_ids() if stopped_only else adapter.managed_runtime_ids())
             return ids, spawn.call_args.args
 
     ids, command = asyncio.run(exercise())
     assert ids == {"full-container-id"}
-    assert command == (
+    expected = (
         "docker", "ps", "--all", "--no-trunc", "--quiet",
         "--filter", "label=nova.sandbox.managed=local",
         "--filter", "label=nova.sandbox.namespace=local",
     )
+    if stopped_only:
+        expected += ("--filter", "status=exited", "--filter", "status=dead")
+    assert command == expected
 
 
 def test_managers_keep_foreign_namespace_runtimes_out_of_reconcile_listing() -> None:

@@ -52,3 +52,64 @@ it("shows a failed image preview with download and retry actions", () => {
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(screen.getByRole("img", { name: "另一张.jpg" })).toBeInTheDocument();
 });
+
+it("keeps standalone PDF text toggle in the header and fills available height without a 65vh cap", async () => {
+  vi.mocked(api.readFileContent).mockReset();
+  vi.mocked(api.readFileContent).mockResolvedValue({
+    content: "第一页正文",
+    blocks: [{ kind: "page", number: 1, text: "第一页正文", truncated: false, needs_ocr: false }],
+    sha256: "pdf-sha",
+    unit: "page",
+    offset: 0,
+    next_offset: null,
+    truncated: false,
+    warnings: [],
+  });
+
+  render(<FileSpaceReader fileId="pdf-1" name="P02-1040.pdf" workspaceId="w" />);
+
+  const frame = screen.getByTitle("预览 P02-1040.pdf");
+  expect(frame).toHaveClass("file-pdf-frame");
+  expect(frame).not.toHaveStyle({ height: "65vh" });
+
+  const header = screen.getByRole("region", { name: "阅读 P02-1040.pdf" }).querySelector("header")!;
+  const toggleBtn = header.querySelector("button");
+  expect(toggleBtn).toHaveTextContent("读取页面文字");
+  expect(api.readFileContent).not.toHaveBeenCalled();
+
+  fireEvent.click(toggleBtn!);
+  expect(await screen.findByText("第一页正文")).toBeInTheDocument();
+  expect(toggleBtn).toHaveTextContent("查看原始页面");
+
+  fireEvent.click(toggleBtn!);
+  expect(screen.getByTitle("预览 P02-1040.pdf")).toBeInTheDocument();
+});
+
+it("supports external toolbar-controlled PDF text mode without rendering a bottom toggle", async () => {
+  vi.mocked(api.readFileContent).mockReset();
+  vi.mocked(api.readFileContent).mockResolvedValue({
+    content: "第二页正文",
+    blocks: [{ kind: "page", number: 2, text: "第二页正文", truncated: false, needs_ocr: false }],
+    sha256: "pdf-sha-2",
+    unit: "page",
+    offset: 0,
+    next_offset: null,
+    truncated: false,
+    warnings: [],
+  });
+
+  const { rerender } = render(
+    <FileSpaceReader fileId="pdf-2" name="slides.pdf" workspaceId="w" showText={false} hideModeToggle />,
+  );
+
+  expect(screen.getByTitle("预览 slides.pdf")).toHaveClass("file-pdf-frame");
+  expect(screen.queryByRole("button", { name: /读取页面文字|页面文字/ })).not.toBeInTheDocument();
+
+  rerender(<FileSpaceReader fileId="pdf-2" name="slides.pdf" workspaceId="w" showText hideModeToggle />);
+  expect(await screen.findByText("第二页正文")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "查看原始页面" })).not.toBeInTheDocument();
+
+  rerender(<FileSpaceReader fileId="pdf-2" name="slides.pdf" workspaceId="w" showText={false} hideModeToggle />);
+  expect(screen.getByTitle("预览 slides.pdf")).toBeInTheDocument();
+  expect(api.readFileContent).toHaveBeenCalledTimes(1);
+});

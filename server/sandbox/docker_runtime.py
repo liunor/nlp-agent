@@ -402,10 +402,18 @@ class DockerRuntimeAdapter:
 
     async def managed_runtime_ids(self) -> set[str]:
         """List only this deployment's containers; unknown namespaces are untouched."""
+        return await self._managed_runtime_ids()
+
+    async def stopped_runtime_ids(self) -> set[str]:
+        """Find exited or dead containers without selecting paused or starting ones."""
+        return await self._managed_runtime_ids("--filter", "status=exited", "--filter", "status=dead")
+
+    async def _managed_runtime_ids(self, *filters: str) -> set[str]:
         process = await asyncio.create_subprocess_exec(
             "docker", "ps", "--all", "--no-trunc", "--quiet",
             "--filter", f"label=nova.sandbox.managed={self.config.namespace}",
             "--filter", f"label=nova.sandbox.namespace={self.config.namespace}",
+            *filters,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

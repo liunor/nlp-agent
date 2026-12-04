@@ -21,7 +21,7 @@ from configs.settings import settings
 
 from server.infrastructure.mysql.models import SandboxEnvironmentModel, SandboxLeaseModel, SandboxRuntimeInstanceModel, SessionModel, UserModel
 
-from .contracts import SandboxCapacityError, SandboxScope
+from .contracts import SandboxCapacityError, SandboxScope, SandboxStartupError
 from .faults import SandboxFaultInjector
 from .host_budget import host_budget_lock
 from .optimization import AdaptivePoolPolicy, host_capacity_blocker, refill_count
@@ -31,6 +31,7 @@ from .warm_pool import claim_nonce_hash, RuntimeClaim, RuntimeState, reconcile_r
 
 
 SCRATCH_ADMISSION_TIMEOUT_SECONDS = 5.0
+FILES_CLAIM_ADMISSION_TIMEOUT_SECONDS = 5.0
 
 
 def _utc_now() -> datetime:
@@ -589,6 +590,10 @@ class WarmPoolManager:
             claim = await self._claim_once(scope, lease_id=lease_id)
         if claim is None:
             self._trace("sandbox.manager.claim.warming", lease_id=lease_id)
+            async with self._session_factory() as session:
+                counts = await self._counts(session)
+            if not counts.ready_count and not counts.creating_count:
+                await self._require_claim_capacity(counts.total_count)
             return None
         external_id = claim.runtime.external_runtime_id
         if external_id and await self._docker.kernel_ready(external_id):
@@ -596,6 +601,17 @@ class WarmPoolManager:
             return claim
         await self.destroy_runtime(claim.runtime.id, reason="kernel.not.ready")
         return None
+
+    async def _require_claim_capacity(self, total_count: int) -> None:
+        pool_max = settings.NLP_AGENT_SANDBOX_RUNTIME_TOTAL_MAX
+        if total_count >= pool_max:
+            blocker = "sandbox_pool_runtime_limit", total_count, pool_max
+        else:
+            blocker = await self._host_capacity_blocker(total_count=total_count)
+        if blocker is not None:
+            code, actual, threshold = blocker
+            self._trace("sandbox.manager.claim.capacity_blocked", code=code, actual=actual, threshold=threshold)
+            raise SandboxCapacityError(code, actual=actual, threshold=threshold)
 
     async def _files_claim_context(self, session, scope, lease_id):
         lease = await session.get(SandboxLeaseModel, lease_id, with_for_update=True)
@@ -630,81 +646,99 @@ class WarmPoolManager:
             raise RuntimeError("Sandbox Manager host capacity lock is required for files bridge")
         # Serializes provisioning with pool refills and orphan reconciliation,
         # including other deployments on this Docker host.
-        async with host_budget_lock(settings.NLP_AGENT_SANDBOX_HOST_LOCK_FILE):
-            async with self._files_claim_lock:
-                existing = None
-                async with self._session_factory.begin() as session:
-                    context = await self._files_claim_context(session, scope, lease_id)
-                    if context is None:
-                        return None
-                    lease, environment = context
-                    environment_id = environment.id
-                    if environment.active_runtime_id:
-                        existing = await session.get(SandboxRuntimeInstanceModel,
-                            environment.active_runtime_id, with_for_update=True)
-                        if (existing is None or existing.state != RuntimeState.ASSIGNED
-                            or existing.environment_id != environment.id
-                            or existing.generation != environment.generation):
-                            existing = None
-                if existing is not None:
-                    check_mount = getattr(self._docker, "files_mount_matches", None)
-                    mount_path = self._files_mounts.path_for(scope.owner_user_id, scope.workspace_id)
-                    if (self._files_mounts.owns(scope.owner_user_id, scope.workspace_id)
-                        and check_mount is not None and await check_mount(existing.external_runtime_id, mount_path)):
-                        async with self._session_factory.begin() as session:
-                            context = await self._files_claim_context(session, scope, lease_id)
-                            runtime = await session.get(SandboxRuntimeInstanceModel, existing.id, with_for_update=True)
-                            if (context is not None and runtime is not None
-                                and runtime.state == RuntimeState.ASSIGNED
-                                and context[1].active_runtime_id == runtime.id
-                                and runtime.generation == context[1].generation):
-                                return self._bind_files_runtime(runtime, *context)
-                        return None
-                    await self.destroy_runtime(existing.id, reason="files_bridge.mount.changed", refill=False)
-                await self._retire_unbound_runtimes()
-                async with self._session_factory.begin() as session:
-                    counts = await self._counts(session)
-                if (counts.total_count >= settings.NLP_AGENT_SANDBOX_RUNTIME_TOTAL_MAX
-                    or not await self._host_allows_create(total_count=counts.total_count)):
-                    return None
-                try:
-                    mount_path = await self._files_mounts.ensure(scope.owner_user_id, scope.workspace_id)
-                except (OSError, RuntimeError) as error:
-                    self._trace("sandbox.manager.claim.files_bridge.mount_failed", error=str(error))
-                    return None
-                runtime_id = str(uuid4())
-                async with self._session_factory.begin() as session:
-                    session.add(SandboxRuntimeInstanceModel(id=runtime_id,
-                        runtime_kind=self._runtime_kind, image_digest=self._docker.image_digest,
-                        resource_profile_id=self._resource_profile_id, environment_id=environment_id, state="creating"))
-                create_options = {}
-                if os.getenv("SANDBOX_FILES_BRIDGE_WRITABLE", "false").lower() == "true":
-                    from server.storage.bridge_writes import BridgeWrites
-                    create_options["files_max_bytes"] = await BridgeWrites(
-                        scope.owner_user_id, scope.workspace_id, self._session_factory).max_file_bytes()
-                await self._create_one(runtime_id=runtime_id, files_mount=mount_path, **create_options)
-                async with self._session_factory.begin() as session:
-                    context = await self._files_claim_context(session, scope, lease_id)
-                    runtime = await session.get(SandboxRuntimeInstanceModel, runtime_id, with_for_update=True)
-                    if (context is not None and runtime is not None
-                        and runtime.state == "creating" and runtime.external_runtime_id):
-                        lease, environment = context
-                        return self._bind_files_runtime(runtime, lease, environment)
-                    external_id = None if runtime is None else runtime.external_runtime_id
-                    if runtime is not None:
-                        runtime.state = RuntimeState.DRAINING
-                        runtime.failure_reason = "files_bridge.claim.invalidated"
-                if external_id:
-                    try:
-                        await self._docker.destroy(external_id)
-                    except Exception:
-                        # Reconciliation retries DRAINING rows.
-                        return None
-                async with self._session_factory.begin() as session:
-                    runtime = await session.get(SandboxRuntimeInstanceModel, runtime_id, with_for_update=True)
-                    if runtime is not None:
-                        runtime.state = RuntimeState.DESTROYED
+        async with AsyncExitStack() as admission:
+            try:
+                async with asyncio.timeout(FILES_CLAIM_ADMISSION_TIMEOUT_SECONDS):
+                    await admission.enter_async_context(host_budget_lock(settings.NLP_AGENT_SANDBOX_HOST_LOCK_FILE))
+                    await admission.enter_async_context(self._files_claim_lock)
+            except TimeoutError as error:
+                code = "sandbox_host_admission_busy"
+                self._trace("sandbox.manager.claim.capacity_blocked", code=code)
+                raise SandboxCapacityError(code, actual=None, threshold=FILES_CLAIM_ADMISSION_TIMEOUT_SECONDS) from error
+            return await self._claim_files_runtime_admitted(scope, lease_id=lease_id)
+
+    async def _claim_files_runtime_admitted(self, scope: SandboxScope, *, lease_id: str) -> RuntimeClaim | None:
+        existing = None
+        async with self._session_factory.begin() as session:
+            context = await self._files_claim_context(session, scope, lease_id)
+            if context is None:
                 return None
+            lease, environment = context
+            environment_id = environment.id
+            if environment.active_runtime_id:
+                existing = await session.get(SandboxRuntimeInstanceModel,
+                    environment.active_runtime_id, with_for_update=True)
+                if (existing is None or existing.state != RuntimeState.ASSIGNED
+                    or existing.environment_id != environment.id
+                    or existing.generation != environment.generation):
+                    existing = None
+        if existing is not None:
+            check_mount = getattr(self._docker, "files_mount_matches", None)
+            mount_path = self._files_mounts.path_for(scope.owner_user_id, scope.workspace_id)
+            mount_matches = (existing.external_runtime_id
+                and self._files_mounts.owns(scope.owner_user_id, scope.workspace_id)
+                and check_mount is not None and await check_mount(existing.external_runtime_id, mount_path))
+            if mount_matches and await self._docker.healthy(existing.external_runtime_id):
+                async with self._session_factory.begin() as session:
+                    context = await self._files_claim_context(session, scope, lease_id)
+                    runtime = await session.get(SandboxRuntimeInstanceModel, existing.id, with_for_update=True)
+                    if (context is not None and runtime is not None
+                        and runtime.state == RuntimeState.ASSIGNED
+                        and context[1].active_runtime_id == runtime.id
+                        and runtime.generation == context[1].generation):
+                        return self._bind_files_runtime(runtime, *context)
+                return None
+            reason = "docker.container.stopped" if mount_matches else "files_bridge.mount.changed"
+            await self.destroy_runtime(existing.id, reason=reason, refill=False)
+        await self._retire_unbound_runtimes()
+        async with self._session_factory.begin() as session:
+            counts = await self._counts(session)
+        await self._require_claim_capacity(counts.total_count)
+        try:
+            mount_path = await self._files_mounts.ensure(scope.owner_user_id, scope.workspace_id)
+        except (OSError, RuntimeError) as error:
+            self._trace("sandbox.manager.claim.files_bridge.mount_failed", error=type(error).__name__)
+            raise SandboxStartupError("sandbox_files_mount_failed") from error
+        runtime_id = str(uuid4())
+        async with self._session_factory.begin() as session:
+            session.add(SandboxRuntimeInstanceModel(id=runtime_id,
+                runtime_kind=self._runtime_kind, image_digest=self._docker.image_digest,
+                resource_profile_id=self._resource_profile_id, environment_id=environment_id, state="creating"))
+        create_options = {}
+        if os.getenv("SANDBOX_FILES_BRIDGE_WRITABLE", "false").lower() == "true":
+            from server.storage.bridge_writes import BridgeWrites
+            create_options["files_max_bytes"] = await BridgeWrites(
+                scope.owner_user_id, scope.workspace_id, self._session_factory).max_file_bytes()
+        await self._create_one(runtime_id=runtime_id, files_mount=mount_path, **create_options)
+        async with self._session_factory.begin() as session:
+            context = await self._files_claim_context(session, scope, lease_id)
+            runtime = await session.get(SandboxRuntimeInstanceModel, runtime_id, with_for_update=True)
+            if (context is not None and runtime is not None
+                and runtime.state == "creating" and runtime.external_runtime_id):
+                lease, environment = context
+                return self._bind_files_runtime(runtime, lease, environment)
+            external_id = None if runtime is None else runtime.external_runtime_id
+            startup_failed = runtime is not None and runtime.state == RuntimeState.FAILED
+            if runtime is not None:
+                runtime.state = RuntimeState.DRAINING
+                if not startup_failed:
+                    runtime.failure_reason = "files_bridge.claim.invalidated"
+        if external_id:
+            try:
+                await self._docker.destroy(external_id)
+            except Exception:
+                # Reconciliation retries DRAINING rows.
+                if startup_failed:
+                    raise SandboxStartupError("sandbox_kernel_start_failed") from None
+                return None
+        async with self._session_factory.begin() as session:
+            runtime = await session.get(SandboxRuntimeInstanceModel, runtime_id, with_for_update=True)
+            if runtime is not None:
+                runtime.state = RuntimeState.DESTROYED
+        if startup_failed:
+            self._trace("sandbox.manager.claim.kernel_start_failed", runtime_id=runtime_id)
+            raise SandboxStartupError("sandbox_kernel_start_failed")
+        return None
 
     async def _claim_once(self, scope: SandboxScope, *, lease_id: str) -> RuntimeClaim | None:
         async with self._session_factory.begin() as session:
@@ -854,8 +888,8 @@ class WarmPoolManager:
             async with AsyncExitStack() as admission:
                 try:
                     async with asyncio.timeout(SCRATCH_ADMISSION_TIMEOUT_SECONDS):
-                        await admission.enter_async_context(host_budget_lock(settings.NLP_AGENT_SANDBOX_HOST_LOCK_FILE))
                         await admission.enter_async_context(self._execution_semaphore)
+                        await admission.enter_async_context(host_budget_lock(settings.NLP_AGENT_SANDBOX_HOST_LOCK_FILE))
                 except TimeoutError as error:
                     raise RuntimeError("Sandbox code capacity is busy; retry after running code finishes.") from error
                 async with self._session_factory() as session:
@@ -1020,8 +1054,11 @@ class WarmPoolManager:
                 )).all()
             )
         database_by_external_id = {row.external_runtime_id: row.id for row in rows if row.external_runtime_id}
+        docker_ids = await self._docker.managed_runtime_ids()
+        stopped_runtime_ids = getattr(self._docker, "stopped_runtime_ids", None)
+        stopped = docker_ids & await stopped_runtime_ids() if stopped_runtime_ids is not None else set()
         actions = reconcile_actions(
-            database_ids=set(database_by_external_id), docker_ids=await self._docker.managed_runtime_ids()
+            database_ids=set(database_by_external_id), docker_ids=docker_ids - stopped
         )
         if actions.mark_missing_failed:
             async with self._session_factory.begin() as session:
@@ -1033,16 +1070,16 @@ class WarmPoolManager:
                     )
                     if runtime is not None and runtime.state != RuntimeState.DESTROYED:
                         runtime.state = RuntimeState.FAILED
-                        runtime.failure_reason = "docker.container.missing"
+                        runtime.failure_reason = "docker.container.stopped" if external_id in stopped else "docker.container.missing"
                         runtime.claim_nonce_hash = None
-        for external_id in actions.destroy_orphans:
+        for external_id in actions.destroy_orphans | stopped:
             try:
                 self._faults.fail_if_configured("docker.destroy")
                 await self._docker.destroy(external_id)
             except Exception:
                 # It remains labelled and will be discovered again on the next pass.
                 pass
-        return actions
+        return ReconcileActions(actions.mark_missing_failed, actions.destroy_orphans | stopped)
 
     async def reconcile(self) -> ReconcileActions:
         """Fail DB rows for vanished containers and remove unmanaged-in-DB orphans."""
@@ -1380,6 +1417,7 @@ class WarmPoolManager:
                         (
                             RuntimeState.READY_UNBOUND,
                             "creating",
+                            "created",
                             RuntimeState.CLAIMING,
                             RuntimeState.ASSIGNED,
                             RuntimeState.DRAINING,
@@ -1390,7 +1428,7 @@ class WarmPoolManager:
         )
         return self._Counts(
             ready_count=sum(state == RuntimeState.READY_UNBOUND for state in rows),
-            creating_count=sum(state == "creating" for state in rows),
+            creating_count=sum(state in {"creating", "created"} for state in rows),
             assigned_count=sum(state == RuntimeState.ASSIGNED for state in rows),
             total_count=len(rows),
         )

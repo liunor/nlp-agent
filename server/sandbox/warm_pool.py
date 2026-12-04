@@ -5,11 +5,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from uuid import uuid4
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.infrastructure.mysql.models import (
@@ -24,6 +24,9 @@ from server.infrastructure.mysql.models import (
 
 from .contracts import SandboxScope
 from .optimization import should_defer_claim
+
+# A browser only waits for one minute and renews its lease while retrying.
+CLAIM_ACTIVITY_WINDOW = timedelta(minutes=1)
 
 
 class RuntimeState(StrEnum):
@@ -127,6 +130,8 @@ class WarmPoolService:
                         SandboxLeaseModel.state == "active",
                         SandboxLeaseModel.runtime_instance_id.is_(None),
                         SandboxLeaseModel.expires_at > now,
+                        func.coalesce(SandboxLeaseModel.renewed_at, SandboxLeaseModel.issued_at)
+                        > now - CLAIM_ACTIVITY_WINDOW,
                         SessionModel.revoked_at.is_(None),
                         SessionModel.expires_at > now,
                         SessionModel.authorization_version == UserModel.authorization_version,

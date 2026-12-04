@@ -10,7 +10,7 @@ import { TeacherWorkspace } from "./TeacherWorkspace";
 import { TeacherRoutes } from "../routes";
 import type { CourseTopic } from "@/shared/types";
 
-const { ensureAuthMock, generateTeacherAIAnalysisMock, getSettingsMock, getTeacherCatalog, getTeacherOverviewMock, listClassroomsMock, listJoinRequestsMock, getClassroomJoinCodeMock, createClassroomMock, updateTeacherAnalysisAnnotationsMock, updateTeacherCatalog } = vi.hoisted(() => ({
+const { ensureAuthMock, generateTeacherAIAnalysisMock, getSettingsMock, getTeacherCatalog, getTeacherOverviewMock, listClassroomsMock, listJoinRequestsMock, getClassroomJoinCodeMock, createClassroomMock, updateTeacherAnalysisAnnotationsMock, updateTeacherCatalog, getTeacherBookDistributeTargetsMock, distributeTeacherBookMock } = vi.hoisted(() => ({
   ensureAuthMock: vi.fn(),
   generateTeacherAIAnalysisMock: vi.fn(),
   getSettingsMock: vi.fn(),
@@ -23,10 +23,12 @@ const { ensureAuthMock, generateTeacherAIAnalysisMock, getSettingsMock, getTeach
   createClassroomMock: vi.fn(),
   updateTeacherCatalog: vi.fn().mockImplementation(async (_workspaceId, next) => ({ catalog: { workspace_id: "default", ...next } })),
   updateTeacherAnalysisAnnotationsMock: vi.fn().mockResolvedValue({ annotations: { workspace_id: "default", focused: [], ignored: [], notes: {} }, revision: 1, updated_at: "2026-08-31T00:00:00Z" }),
+  getTeacherBookDistributeTargetsMock: vi.fn().mockResolvedValue({ source_workspace_id: "default", topics: [], blueprint_counts: { exercise: 0, review: 0, guided: 0 }, classrooms: [] }),
+  distributeTeacherBookMock: vi.fn(),
 }));
 vi.mock("@/platform/http/api", () => ({
   ensureAuth: ensureAuthMock,
-  api: { getTeacherQuestionActivity: vi.fn().mockResolvedValue({ summary: { question_count: 0, user_count: 0 }, items: [], total: 0, frequent: [], frequent_total: 0, page_size: 10 }), getSettings: getSettingsMock, getTeacherOverview: getTeacherOverviewMock, getTeacherCatalog, updateTeacherCatalog, generateTeacherAIAnalysis: generateTeacherAIAnalysisMock, updateTeacherAnalysisAnnotations: updateTeacherAnalysisAnnotationsMock, listClassroomMembers: vi.fn().mockResolvedValue({ items: [], total: 0 }), listClassrooms: listClassroomsMock, listJoinRequests: listJoinRequestsMock, getClassroomJoinCode: getClassroomJoinCodeMock, createClassroom: createClassroomMock },
+  api: { getTeacherQuestionActivity: vi.fn().mockResolvedValue({ summary: { question_count: 0, user_count: 0 }, items: [], total: 0, frequent: [], frequent_total: 0, page_size: 10 }), getSettings: getSettingsMock, getTeacherOverview: getTeacherOverviewMock, getTeacherCatalog, updateTeacherCatalog, generateTeacherAIAnalysis: generateTeacherAIAnalysisMock, updateTeacherAnalysisAnnotations: updateTeacherAnalysisAnnotationsMock, listClassroomMembers: vi.fn().mockResolvedValue({ items: [], total: 0 }), listClassrooms: listClassroomsMock, listJoinRequests: listJoinRequestsMock, getClassroomJoinCode: getClassroomJoinCodeMock, createClassroom: createClassroomMock, getTeacherBookDistributeTargets: getTeacherBookDistributeTargetsMock, distributeTeacherBook: distributeTeacherBookMock },
 }));
 
 describe("TeacherWorkspace catalog CRUD", () => {
@@ -738,5 +740,21 @@ describe("LearningAnalysisPage teacher annotations", () => {
     expect(screen.getByText("0/2000")).toBeVisible();
     fireEvent.change(textarea, { target: { value: "跟进课后练习" } });
     expect(screen.getByText("6/2000")).toBeVisible();
+  });
+
+  it("shows book distribution trigger only for developer/admin on topics and opens modal", async () => {
+    history.replaceState({}, "", "/teacher/topics");
+    const view = render(<TeacherWorkspace page="topics" />);
+    expect(await screen.findByRole("button", { name: "保存教学目录" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "下发教材到班级" })).not.toBeInTheDocument();
+
+    ensureAuthMock.mockResolvedValue({ roles: ["developer"], workspace_ids: ["default"] });
+    view.unmount();
+    render(<TeacherWorkspace page="topics" />);
+
+    const distributeBtn = await screen.findByRole("button", { name: "下发教材到班级" });
+    expect(distributeBtn).toBeVisible();
+    fireEvent.click(distributeBtn);
+    expect(await screen.findByRole("dialog", { name: "将工作区教材下发到班级" })).toBeVisible();
   });
 });
