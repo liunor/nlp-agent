@@ -1,3 +1,4 @@
+import { SandboxCodeSave } from "./SandboxCodeSave";
 import { WorkspaceTab } from "./WorkspaceTab";
 import { BookOpenCheck, BookOpenText, Code2, Contrast, Copy, Cpu, Download, FileText, MemoryStick, MessageSquareText, Moon, Pencil, Play, Plus, RotateCcw, Sun, Terminal, Timer, Trash2, ZoomIn, ZoomOut } from "lucide-react";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
@@ -11,6 +12,9 @@ export type ToolDockTool = "files" | "learning" | "book" | "sandbox" | "whiteboa
 export type ToolDockTabDropPosition = "before" | "after";
 export interface SandboxSourceRequest {
   source: string;
+  filename?: string;
+  userId?:string|null;
+  workspaceId?:string;
   requestId: number;
 }
 
@@ -85,7 +89,7 @@ function PythonSyntax({ source }: { source: string }) {
   return <>{fragments}</>;
 }
 
-function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, executionDisabled = false }: { onExplainCode: (source: string) => void; sourceRequest?: SandboxSourceRequest | null; executionDisabled?: boolean }) {
+function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSourceConsumed, executionDisabled = false }: { workspaceId?:string; onSourceConsumed?:()=>void; onExplainCode: (source: string) => void; sourceRequest?: SandboxSourceRequest | null; executionDisabled?: boolean }) {
   // Keep the local in-memory preview immediately usable; a Docker response
   // without its mandatory ticket replaces this optimistic display with
   // “warming” before any privileged execution is attempted.
@@ -93,6 +97,8 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, executionDisabled
   const [leaseNotice, setLeaseNotice] = useState("");
   const [leaseAttempt, setLeaseAttempt] = useState(0);
   const [source, setSource] = useState(() => sourceRequest?.source ?? "# 在这里运行 Python 代码\n");
+  const [filename,setFilename]=useState(sourceRequest?.filename??"main.py");
+  const [saveRequest,setSaveRequest]=useState<{id:number;source:string}|null>(null);
   const [result, setResult] = useState("");
   const [running, setRunning] = useState(false);
   const [runtimeTicket, setRuntimeTicket] = useState<string | null>(null);
@@ -137,9 +143,9 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, executionDisabled
 
   useEffect(() => {
     if (!sourceRequest) return undefined;
-    const timer = window.setTimeout(() => setSource(sourceRequest.source), 0);
+    const timer = window.setTimeout(() => {setSource(sourceRequest.source);setFilename(sourceRequest.filename??"main.py");onSourceConsumed?.();}, 0);
     return () => window.clearTimeout(timer);
-  }, [sourceRequest]);
+  }, [sourceRequest, onSourceConsumed]);
 
   useEffect(() => {
     let active = true;
@@ -327,15 +333,7 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, executionDisabled
       // Local UI preferences remain optional in privacy-restricted browsers.
     }
   };
-  const downloadSource = () => {
-    const blob = new Blob([source], { type: "text/x-python;charset=utf-8" });
-    const url = typeof URL.createObjectURL === "function" ? URL.createObjectURL(blob) : `data:text/plain;charset=utf-8,${encodeURIComponent(source)}`;
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = "main.py";
-    anchor.click();
-    if (typeof URL.revokeObjectURL === "function" && !url.startsWith("data:")) window.setTimeout(() => URL.revokeObjectURL(url), 0);
-  };
+  const downloadSource = () => setSaveRequest(current=>({id:(current?.id??0)+1,source}));
   const copySource = async () => {
     try {
       if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(source);
@@ -412,7 +410,7 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, executionDisabled
   const workbenchStyle = { "--sandbox-editor-font-size": `${editorFontSize}px` } as CSSProperties;
   return <section ref={workbenchRef} className={"sandbox-workbench " + (resizingOutput ? "is-resizing" : "")} role="region" aria-label="代码工作台" data-editor-theme={editorTheme} style={workbenchStyle}>
     <header className="sandbox-workbench-titlebar">
-      <div className="sandbox-file-tab"><Code2 size={16} /><strong>Code Runner</strong><span>main.py</span><small>Python</small></div>
+      <div className="sandbox-file-tab"><Code2 size={16} /><strong>Code Runner</strong><span>{filename}</span><small>Python</small></div>
       <div className="sandbox-theme-switcher" role="group" aria-label="代码编辑器主题">
         {sandboxThemes.map((theme) => {
           const Icon = theme.icon;
@@ -428,6 +426,7 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, executionDisabled
         <button type="button" aria-label="清空代码" title="清空代码" onClick={() => updateSourceAndSelection("", 0)}><Trash2 size={16} /></button>
       </div>
     </header>
+    <SandboxCodeSave request={saveRequest} workspaceId={workspaceId} filename={filename} onSaved={setFilename}/>
     {leaseNotice && <div className="sandbox-lease-notice" role="status"><span>{leaseNotice}</span>{leaseStatus === "error" && <button type="button" onClick={() => { setLeaseStatus("creating"); setLeaseNotice("正在重新申请运行环境。"); setLeaseAttempt((current) => current + 1); }}>重试连接</button>}</div>}
     <div className="sandbox-environment-bar" aria-label="运行环境版本">
       <div className={`sandbox-runtime-status ${leaseStatus}`}><i />{leaseStatus === "creating" ? "等待可用环境…" : leaseStatus === "ready" ? "Kernel 已就绪" : "运行环境不可用"}</div>
@@ -535,7 +534,7 @@ function ToolPicker({ onOpenTool, fileUnreadCount = 0 }: { onOpenTool: (tool: To
   </nav>;
 }
 
-export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, onToolMenuOpenChange, onOpenTool, onReorderTools, onCloseTool, onActiveToolChange, onExplainCode, sandboxExecutionDisabled = false, learningPanel, knowledgeBookPanel, whiteboardPanel, sandboxSource, filesUserId, filesWorkspaceId, filesPreview, fileUnreadCount = 0, filesOpenMessagesRequest = 0, filesOpenFilesRequest = 0 }: {
+export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, onToolMenuOpenChange, onOpenTool, onReorderTools, onCloseTool, onActiveToolChange, onExplainCode, sandboxExecutionDisabled = false, learningPanel, knowledgeBookPanel, whiteboardPanel, sandboxSource, filesUserId, filesWorkspaceId, filesPreview, fileUnreadCount = 0, filesOpenMessagesRequest = 0, filesOpenFilesRequest = 0, onSandboxSourceConsumed }: {
   open: boolean;
   expanded: boolean;
   openTools: ToolDockTool[];
@@ -558,6 +557,7 @@ export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, 
   fileUnreadCount?: number;
   filesOpenMessagesRequest?: number;
   filesOpenFilesRequest?: number;
+  onSandboxSourceConsumed?:()=>void;
 }) {
   const [width, setWidth] = useState(() =>
   Math.min(DEFAULT_DOCK_WIDTH, getMaxDockWidth()),
@@ -763,7 +763,7 @@ export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, 
           const panelShare = currentPanelWidths[index] ?? 0;
           return <Fragment key={tool}>
             <div className="tool-dock-panel" data-active={tool === activeTool ? "true" : "false"}>
-              {tool === "files" ? <FilesPanel key={filesUserId + ":" + filesWorkspaceId} userId={filesUserId} workspaceId={filesWorkspaceId} previewRequest={filesPreview} openMessagesRequest={filesOpenMessagesRequest} openFilesRequest={filesOpenFilesRequest} /> : tool === "learning" ? learningPanel : tool === "book" ? knowledgeBookPanel : tool === "whiteboard" ? whiteboardPanel : <SandboxPhaseZeroPanel onExplainCode={onExplainCode} sourceRequest={sandboxSource} executionDisabled={sandboxExecutionDisabled} />}
+              {tool === "files" ? <FilesPanel key={filesUserId + ":" + filesWorkspaceId} userId={filesUserId} workspaceId={filesWorkspaceId} previewRequest={filesPreview} openMessagesRequest={filesOpenMessagesRequest} openFilesRequest={filesOpenFilesRequest} /> : tool === "learning" ? learningPanel : tool === "book" ? knowledgeBookPanel : tool === "whiteboard" ? whiteboardPanel : <SandboxPhaseZeroPanel key={`${filesUserId}:${filesWorkspaceId}`} workspaceId={filesWorkspaceId} onSourceConsumed={onSandboxSourceConsumed} onExplainCode={onExplainCode} sourceRequest={sandboxSource} executionDisabled={sandboxExecutionDisabled} />}
             </div>
             {index < openTools.length - 1 && <div className="tool-dock-panel-resizer" role="separator" aria-label={`调整${item.label}与${tools.find((candidate) => candidate.id === openTools[index + 1])?.label ?? "下个页面"}面板宽度`} aria-orientation="vertical" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(panelShare)} tabIndex={0} onLostPointerCapture={() => { panelResizeStart.current = null; setPanelResizing(false); }} onPointerDown={(event) => beginPanelResize(index, event)} onKeyDown={(event) => resizePanelWithKeyboard(index, event)}><i /></div>}
           </Fragment>;

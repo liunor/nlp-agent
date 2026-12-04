@@ -1,3 +1,4 @@
+import { beginSandboxCodeOpen, isCurrentSandboxCodeOpen } from "./sandbox-code-routing";
 import { StorageNameDialog } from "./StorageNameDialog";
 import { LearningImportPanel } from "./LearningImportPanel";
 import { formatBytes, type FilesPanelPreviewRequest } from "./document-import";
@@ -619,6 +620,9 @@ function ScopedFilesPanel({
   const [previousPreviewRequest, setPreviousPreviewRequest] = useState(previewRequest);
   const handledMessagesReqRef = useRef(0);
   const handledFilesReqRef = useRef(0);
+  const [codeOpenError,setCodeOpenError]=useState("");
+  const codeOpenVersion=useRef(0);
+  useEffect(()=>()=>{codeOpenVersion.current++;},[]);
   const [importToolbar, setImportToolbar] = useState<HTMLDivElement | null>(null);
   const [toolbarContainer, setToolbarContainer] = useState<HTMLDivElement | null>(null);
   const [usage, setUsage] = useState<StorageUsage | null>(null);
@@ -658,7 +662,19 @@ function ScopedFilesPanel({
     return () => window.removeEventListener("file-transfers:open", onOpenTransfers);
   }, []);
 
-  const openStorageDocument = useCallback((item: StorageDocument, fileWorkspaceId = workspaceId) => {
+  const openStorageDocument = useCallback(async (item: StorageDocument, fileWorkspaceId = workspaceId) => {
+    const version=++codeOpenVersion.current;
+    setCodeOpenError("");
+    if (/\.(py|pyw)$/i.test(item.name)) {
+      const command=beginSandboxCodeOpen();
+      try {
+        const result=await api.readStorageFile(item.id,fileWorkspaceId);
+        if(version!==codeOpenVersion.current || !isCurrentSandboxCodeOpen(command))return;
+        if(result.truncated)throw new Error("代码文件过大，无法完整打开编辑，请下载原件。");
+        window.dispatchEvent(new CustomEvent("file-space:open-code",{detail:{userId,workspaceId,fileWorkspaceId,source:result.content,filename:item.name}}));
+      } catch(reason) {if(version===codeOpenVersion.current && isCurrentSandboxCodeOpen(command))setCodeOpenError(reason instanceof Error?reason.message:"无法打开代码文件");}
+      return;
+    }
     if (/\.excalidraw$/i.test(item.name)) {
       window.dispatchEvent(new CustomEvent("file-space:open-whiteboard", { detail: {userId, workspaceId:fileWorkspaceId, file:{...item,kind:"file"}} }));
       return;
@@ -679,6 +695,7 @@ function ScopedFilesPanel({
   const capacityState = capacityStates.includes("full") ? "full" : capacityStates.includes("critical") ? "critical" : capacityStates.includes("warning") ? "warning" : "normal";
   const capacityMessage = capacityState === "full" ? "空间已满" : capacityState === "critical" ? "空间即将用尽" : "空间接近上限";
   return <section className="files-panel files-manager-shell" aria-label="文件工具">
+    {codeOpenError&&<div className="files-panel-error" role="alert">{codeOpenError}<button type="button" aria-label="关闭代码打开提示" onClick={()=>setCodeOpenError("")}>×</button></div>}
     <Collapsible.Root className="files-unified-header">
       <div className="files-navigation-toolbar" role="group" aria-label="文件导航与操作">
         <Collapsible.Trigger className="storage-summary-trigger" aria-label="文件空间" title="查看空间用量"><FolderOpen size={16} /><ChevronDown size={13} /><span>文件空间</span>{capacityState !== "normal" && <span className="storage-capacity-notice" role="status" aria-label="空间容量提醒" data-state={capacityState}>{capacityMessage}</span>}</Collapsible.Trigger>
