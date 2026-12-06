@@ -15,11 +15,18 @@ import time
 import os
 
 from uuid import uuid4
-from sqlalchemy import exists, select, text
+from sqlalchemy import and_, exists, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from configs.settings import settings
 
-from server.infrastructure.mysql.models import SandboxEnvironmentModel, SandboxLeaseModel, SandboxRuntimeInstanceModel, SessionModel, UserModel
+from server.infrastructure.mysql.models import (
+    SandboxEnvironmentModel,
+    SandboxExecutionModel,
+    SandboxLeaseModel,
+    SandboxRuntimeInstanceModel,
+    SessionModel,
+    UserModel,
+)
 
 from .contracts import SandboxCapacityError, SandboxScope, SandboxStartupError
 from .faults import SandboxFaultInjector
@@ -426,7 +433,7 @@ class WarmPoolManager:
                 # Reserve rows on the advisory-lock connection before Docker
                 # I/O.  Releasing the lock before provisioning avoids asking
                 # a one-connection MySQL pool for a second connection.
-                await self._fail_stale_creating(lock_session)
+                await self._fail_stale_provisioning(lock_session)
                 counts = await self._counts(lock_session)
                 target = await self._effective_ready_target()
                 deficit = refill_deficit(
@@ -637,6 +644,7 @@ class WarmPoolManager:
         runtime.environment_id = environment.id
         runtime.generation = environment.generation
         runtime.claim_nonce_hash = claim_nonce_hash(nonce)
+        runtime.last_heartbeat_at = _utc_now()
         environment.active_runtime_id = runtime.id
         lease.runtime_instance_id = runtime.id
         return RuntimeClaim(runtime=runtime, nonce=nonce)
@@ -693,22 +701,28 @@ class WarmPoolManager:
         await self._retire_unbound_runtimes()
         async with self._session_factory.begin() as session:
             counts = await self._counts(session)
+        if (
+            counts.total_count >= settings.NLP_AGENT_SANDBOX_RUNTIME_TOTAL_MAX
+            and await self._reclaim_idle_files_runtime(exclude_environment_id=environment_id)
+        ):
+            async with self._session_factory.begin() as session:
+                counts = await self._counts(session)
         await self._require_claim_capacity(counts.total_count)
         try:
             mount_path = await self._files_mounts.ensure(scope.owner_user_id, scope.workspace_id)
         except (OSError, RuntimeError) as error:
             self._trace("sandbox.manager.claim.files_bridge.mount_failed", error=type(error).__name__)
             raise SandboxStartupError("sandbox_files_mount_failed") from error
-        runtime_id = str(uuid4())
-        async with self._session_factory.begin() as session:
-            session.add(SandboxRuntimeInstanceModel(id=runtime_id,
-                runtime_kind=self._runtime_kind, image_digest=self._docker.image_digest,
-                resource_profile_id=self._resource_profile_id, environment_id=environment_id, state="creating"))
         create_options = {}
         if os.getenv("SANDBOX_FILES_BRIDGE_WRITABLE", "false").lower() == "true":
             from server.storage.bridge_writes import BridgeWrites
             create_options["files_max_bytes"] = await BridgeWrites(
                 scope.owner_user_id, scope.workspace_id, self._session_factory).max_file_bytes()
+        runtime_id = str(uuid4())
+        async with self._session_factory.begin() as session:
+            session.add(SandboxRuntimeInstanceModel(id=runtime_id,
+                runtime_kind=self._runtime_kind, image_digest=self._docker.image_digest,
+                resource_profile_id=self._resource_profile_id, environment_id=environment_id, state="creating"))
         await self._create_one(runtime_id=runtime_id, files_mount=mount_path, **create_options)
         async with self._session_factory.begin() as session:
             context = await self._files_claim_context(session, scope, lease_id)
@@ -739,6 +753,45 @@ class WarmPoolManager:
             self._trace("sandbox.manager.claim.kernel_start_failed", runtime_id=runtime_id)
             raise SandboxStartupError("sandbox_kernel_start_failed")
         return None
+
+    async def _reclaim_idle_files_runtime(self, *, exclude_environment_id: str) -> bool:
+        """Fence one idle kernel while the caller holds the provisioning locks."""
+        idle_seconds = settings.NLP_AGENT_SANDBOX_FILES_IDLE_RECLAIM_S
+        if idle_seconds is None:
+            idle_seconds = 300 if settings.NLP_AGENT_DEPLOYMENT_ENV == "test" else 0
+        if idle_seconds <= 0:
+            return False
+        # Keep the idle window longer than any admitted execution. Check the
+        # audit rows as well for pending commands and kernels started before
+        # the Manager recorded activity on execution.
+        cutoff = _utc_now() - timedelta(seconds=max(120, idle_seconds))
+        runtime = SandboxRuntimeInstanceModel
+        execution = SandboxExecutionModel
+        last_activity = func.coalesce(runtime.last_heartbeat_at, runtime.created_at)
+        recent_command = exists(select(execution.id).where(
+            execution.environment_id == runtime.environment_id,
+            execution.runtime_instance_id == runtime.id,
+            func.coalesce(execution.completed_at, execution.started_at, execution.created_at) >= cutoff,
+        ))
+        async with self._session_factory.begin() as session:
+            candidate = await session.scalar(
+                select(runtime).where(
+                    runtime.resource_profile_id == self._resource_profile_id,
+                    runtime.state == RuntimeState.ASSIGNED,
+                    runtime.environment_id != exclude_environment_id,
+                    last_activity < cutoff,
+                    ~recent_command,
+                ).order_by(last_activity, runtime.id).limit(1).with_for_update(skip_locked=True)
+            )
+            if candidate is None:
+                return False
+            # Execute takes the same row lock before entering Docker. Once
+            # DRAINING is committed, existing tickets cannot start a command.
+            candidate.state = RuntimeState.DRAINING
+            candidate.claim_nonce_hash = None
+            candidate.failure_reason = "runtime.idle.reclaimed"
+            runtime_id, external_id = candidate.id, candidate.external_runtime_id
+        return await self._destroy_draining_runtime(runtime_id, external_id, reason="runtime.idle.reclaimed")
 
     async def _claim_once(self, scope: SandboxScope, *, lease_id: str) -> RuntimeClaim | None:
         async with self._session_factory.begin() as session:
@@ -778,6 +831,14 @@ class WarmPoolManager:
             if runtime is None:
                 return
             external_id = runtime.external_runtime_id
+        if not await self._destroy_draining_runtime(runtime_id, external_id, reason=reason):
+            return
+        # Refill can take the shared host lock, so claims and resets which
+        # already hold it arrange their own refill.
+        if refill:
+            await self.refill()
+
+    async def _destroy_draining_runtime(self, runtime_id: str, external_id: str | None, *, reason: str) -> bool:
         if external_id:
             try:
                 self._faults.fail_if_configured("docker.destroy")
@@ -787,7 +848,7 @@ class WarmPoolManager:
                     runtime = await session.get(SandboxRuntimeInstanceModel, runtime_id, with_for_update=True)
                     if runtime is not None:
                         runtime.failure_reason = f"destroy.retry: {error}"[:500]
-                return
+                return False
         async with self._session_factory.begin() as session:
             runtime = await session.scalar(
                 select(SandboxRuntimeInstanceModel)
@@ -797,13 +858,8 @@ class WarmPoolManager:
             if runtime is not None:
                 runtime.failure_reason = reason
             await warm_pool_service.mark_destroyed(session, runtime_id)
-        # Reset performs a claim immediately after destroying the old
-        # runtime.  It must not hold that request on a pool-wide advisory lock
-        # while trying to refill; the next regular reconcile will replenish
-        # capacity when needed.
-        if refill:
-            await self.refill()
         self._trace("sandbox.manager.destroy.completed", runtime_id=runtime_id, reason=reason)
+        return True
 
     async def reset_runtime(
         self,
@@ -1042,13 +1098,15 @@ class WarmPoolManager:
 
     async def _reconcile_containers_locked(self) -> ReconcileActions:
         """Compare only while no shared-host scratch/provisioning owns the lock."""
-        async with self._session_factory() as session:
+        async with self._session_factory.begin() as session:
+            await self._fail_stale_provisioning(session)
             rows = list(
                 (await session.scalars(
                     select(SandboxRuntimeInstanceModel).where(
                         SandboxRuntimeInstanceModel.external_runtime_id.is_not(None),
                         SandboxRuntimeInstanceModel.state.in_(
-                            (RuntimeState.READY_UNBOUND, RuntimeState.ASSIGNED, RuntimeState.DRAINING)
+                            ("creating", "created", RuntimeState.CLAIMING, RuntimeState.READY_UNBOUND,
+                             RuntimeState.ASSIGNED, RuntimeState.DRAINING)
                         ),
                     )
                 )).all()
@@ -1237,6 +1295,7 @@ class WarmPoolManager:
                 runtime.claim_nonce_hash = None
             elif runtime.claim_nonce_hash is not None:
                 raise PermissionError("sandbox command lease, generation, or nonce is invalid")
+            runtime.last_heartbeat_at = _utc_now()
             external_id = runtime.external_runtime_id
         if not external_id:
             raise RuntimeError("claimed runtime has no container id")
@@ -1327,15 +1386,21 @@ class WarmPoolManager:
             async with self._session_factory.begin() as session:
                 await warm_pool_service.mark_destroyed(session, runtime_id)
 
-    async def _fail_stale_creating(self, session: AsyncSession) -> None:
+    async def _fail_stale_provisioning(self, session: AsyncSession) -> None:
         deadline = _utc_now() - timedelta(minutes=5)
         rows = list(
             (await session.scalars(
                 select(SandboxRuntimeInstanceModel)
                 .where(
                     SandboxRuntimeInstanceModel.resource_profile_id == self._resource_profile_id,
-                    SandboxRuntimeInstanceModel.state == "creating",
-                    SandboxRuntimeInstanceModel.created_at < deadline,
+                    or_(
+                        SandboxRuntimeInstanceModel.state.in_(("creating", "created", RuntimeState.CLAIMING)),
+                        and_(
+                            SandboxRuntimeInstanceModel.state == RuntimeState.DRAINING,
+                            SandboxRuntimeInstanceModel.external_runtime_id.is_(None),
+                        ),
+                    ),
+                    SandboxRuntimeInstanceModel.updated_at < deadline,
                 )
                 .with_for_update()
             )).all()

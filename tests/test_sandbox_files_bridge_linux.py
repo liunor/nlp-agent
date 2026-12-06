@@ -1,6 +1,7 @@
 """Real MySQL -> FUSE -> gVisor read and read-only rejection on Linux CI."""
 
 import os
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -20,9 +21,9 @@ async def test_real_personal_file_is_readable_and_readonly_in_runsc(monkeypatch,
     from configs.settings import settings
     from core.observability.runtime import global_telemetry
     from server.infrastructure.mysql import DatabaseConfig, create_engine, create_session_factory
-    from server.infrastructure.mysql.models import SandboxLeaseModel, UserFileModel
+    from server.infrastructure.mysql.models import SandboxExecutionModel, SandboxLeaseModel, SandboxRuntimeInstanceModel, UserFileModel
     from server.rbac.service import rbac_service
-    from server.sandbox.contracts import SandboxScope
+    from server.sandbox.contracts import SandboxCapacityError, SandboxScope
     from server.sandbox.docker_runtime import DockerRuntimeAdapter, DockerRuntimeConfig
     from server.sandbox.manager import WarmPoolManager
     from server.sandbox.service import sandbox_lifecycle_service
@@ -90,9 +91,67 @@ async def test_real_personal_file_is_readable_and_readonly_in_runsc(monkeypatch,
         reused = await manager.claim(scope, lease_id=lease.id)
         assert reused.runtime.id == claim.runtime.id
         assert reused.nonce != claim.nonce
-        await manager.destroy_runtime(claim.runtime.id, reason="test.complete", refill=False)
+
+        # Saturate a one-slot pool. A pending command protects a kernel even
+        # if its last admitted activity predates the idle cutoff.
+        monkeypatch.setattr(settings, "NLP_AGENT_SANDBOX_RUNTIME_TOTAL_MAX", 1)
+        monkeypatch.setattr(settings, "NLP_AGENT_SANDBOX_FILES_IDLE_RECLAIM_S", 300)
+        async with factory.begin() as session:
+            next_user = await UserService(session).create_user(UserCreate(
+                username="files" + uuid4().hex[:10], display_name="Next sandbox user", password="InitialPw0rd1"))
+        _, next_claims = await auth.login(factory, next_user.username, "InitialPw0rd1", client_key=namespace)
+        async with factory.begin() as session:
+            principal = await rbac_service.principal_for_user_id(session, next_user.id)
+            next_scope = SandboxScope.from_authenticated_request(principal, next_claims)
+            next_lease = (await sandbox_lifecycle_service.ensure_current_lease(session, next_scope))["lease"]
+            row = await session.get(SandboxRuntimeInstanceModel, claim.runtime.id)
+            now = datetime.now(UTC).replace(tzinfo=None)
+            row.last_heartbeat_at = now - timedelta(minutes=6)
+            execution_id = str(uuid4())
+            session.add(SandboxExecutionModel(
+                id=execution_id, environment_id=lease.environment_id, runtime_instance_id=row.id,
+                lease_id=lease.id, owner_user_id=user.id, workspace_id=scope.workspace_id,
+                actor_type="browser", request_id=execution_id, status="running",
+                generation=row.generation, started_at=now,
+            ))
+        with pytest.raises(SandboxCapacityError) as blocked:
+            await manager.claim(next_scope, lease_id=next_lease["id"])
+        assert blocked.value.code == "sandbox_pool_runtime_limit"
+        assert await adapter.healthy(claim.runtime.external_runtime_id)
+
+        async with factory.begin() as session:
+            command = await session.get(SandboxExecutionModel, execution_id)
+            command.status = "completed"
+            command.started_at = command.completed_at = now - timedelta(minutes=6)
+        next_runtime = await manager.claim(next_scope, lease_id=next_lease["id"])
+        assert next_runtime is not None and next_runtime.runtime.id != claim.runtime.id
+        assert not await adapter.healthy(claim.runtime.external_runtime_id)
+        assert physical.read_bytes() == content
+        result = await manager.execute_claimed(next_scope, lease_id=next_lease["id"],
+            runtime_id=next_runtime.runtime.id, generation=next_runtime.runtime.generation,
+            nonce=next_runtime.nonce, source="print(42)")
+        assert result["status"] == "completed" and result["stdout"].strip() == "42"
+        with pytest.raises(PermissionError):
+            await manager.execute_claimed(scope, lease_id=lease.id, runtime_id=claim.runtime.id,
+                generation=claim.runtime.generation, nonce=reused.nonce, source="print(1)")
+        await manager.destroy_runtime(next_runtime.runtime.id, reason="test.complete", refill=False)
+        async with factory.begin() as session:
+            stale_ids = []
+            for state in ("creating", "created", "claiming", "draining"):
+                runtime_id = str(uuid4())
+                stale_ids.append(runtime_id)
+                session.add(SandboxRuntimeInstanceModel(
+                    id=runtime_id, runtime_kind="docker", resource_profile_id=namespace, state=state,
+                    created_at=now - timedelta(minutes=6), updated_at=now - timedelta(minutes=6),
+                ))
+        await manager.reconcile()
+        async with factory() as session:
+            states = (await session.scalars(select(SandboxRuntimeInstanceModel.state)
+                .where(SandboxRuntimeInstanceModel.id.in_(stale_ids)))).all()
+            assert states == ["failed"] * len(stale_ids)
         await manager._reap_files_mounts()
         assert not manager._files_mounts.has_mounts
+        monkeypatch.setattr(settings, "NLP_AGENT_SANDBOX_RUNTIME_TOTAL_MAX", 4)
         # The same isolated MySQL/storage fixture also exercises real writable
         # FUSE callbacks, runsc limits, atomic save and transaction rollback.
         import runpy

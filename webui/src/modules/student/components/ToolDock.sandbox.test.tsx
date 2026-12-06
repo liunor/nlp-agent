@@ -70,10 +70,12 @@ it("bounds waiting for an unavailable pool instead of polling forever", async ()
 });
 
 it("waits for a free slot and enables execution once the next claim succeeds", async () => {
-  mocks.lease.mockResolvedValueOnce({ ...warming, pool_status: "busy" }).mockResolvedValue(ready);
+  mocks.lease.mockResolvedValueOnce({
+    ...warming, pool_status: "busy", pool_reason: "sandbox_pool_runtime_limit",
+  }).mockResolvedValue(ready);
   showSandbox();
   await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
-  expect(screen.getByRole("status")).toHaveTextContent("容量暂时不足");
+  expect(screen.getByRole("status")).toHaveTextContent("沙箱名额已满");
   expect(mocks.lease).toHaveBeenCalledTimes(1);
   await act(async () => { await vi.advanceTimersByTimeAsync(1_501); });
   expect(screen.getByRole("button", { name: "运行代码" })).toBeEnabled();
