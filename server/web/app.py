@@ -40,6 +40,7 @@ from gateway.contracts import (
 from gateway.core import BackendGateway
 from server.infrastructure.mysql.models import ClassroomModel
 from server.web.auth import (
+    LoginRateLimitError,
     AuthenticationError,
     CsrfRejectedError,
     OriginRejectedError,
@@ -47,6 +48,7 @@ from server.web.auth import (
     SessionClaims,
 )
 from server.web.database_auth import DatabaseSessionAuth, DatabaseSessionClaims
+from server.web.login_budget import LoginLimitUnavailable
 from server.rbac.catalog import permission_display, role_display
 from server.agent.session_service import DatabaseSessionService, local_session_service
 from server.storage.quota import StorageQuotaExceeded
@@ -378,6 +380,7 @@ def create_app(
     gateway_factory: GatewayFactory = BackendGateway,
     auth: SameOriginSessionAuth | None = None,
     allowed_hosts: list[str] | None = None,
+    enable_api_docs: bool = False,
 ) -> FastAPI:
     web_config = settings.web_runtime
     auth_injected = auth is not None
@@ -658,8 +661,9 @@ def create_app(
         title="NLP Agent Web API",
         version="1.0.0",
         lifespan=lifespan,
-        docs_url="/api/docs",
-        openapi_url="/api/openapi.json",
+        docs_url="/api/docs" if enable_api_docs else None,
+        openapi_url="/api/openapi.json" if enable_api_docs else None,
+        swagger_ui_oauth2_redirect_url=None,
         redoc_url=None,
     )
     app.state.auth = auth
@@ -847,6 +851,21 @@ def create_app(
         SessionClaims | DatabaseSessionClaims, Depends(write_access)
     ]
 
+    @app.exception_handler(LoginRateLimitError)
+    async def login_rate_limit_error(request: Request, error: LoginRateLimitError):
+        response = _problem(
+            request, status_code=429, code="login_rate_limited",
+            title="Too many login attempts", extra={"retry_after_s": error.retry_after_s},
+        )
+        response.headers["Retry-After"] = str(error.retry_after_s)
+        return response
+
+
+    @app.exception_handler(LoginLimitUnavailable)
+    async def login_budget_unavailable(request: Request, _error: LoginLimitUnavailable):
+        return _problem(request, status_code=503, code="login_unavailable",
+                        title="Login temporarily unavailable")
+
     @app.exception_handler(AuthenticationError)
     async def authentication_error(request: Request, _error: AuthenticationError):
         return _problem(
@@ -993,9 +1012,10 @@ def create_app(
         if not await code_store.consume_code(
             db, kind="captcha", subject=body.captcha_id, code=body.captcha_code
         ):
-            raise HTTPException(
+            # Returning commits retirement of the one-time challenge.
+            return JSONResponse(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid or expired CAPTCHA",
+                content={"detail": "Invalid or expired CAPTCHA"},
             )
         try:
             email = normalize_email(body.email)
@@ -1120,14 +1140,10 @@ def create_app(
         service = UserService(db)
         try:
             user = await service.register_user(body)
-        except InvalidCaptchaError as error:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)
-            ) from error
-        except InvalidEmailCodeError as error:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)
-            ) from error
+        except (InvalidCaptchaError, InvalidEmailCodeError) as error:
+            # These checks precede user creation. Commit consumption even
+            # when the submitted answer is invalid.
+            return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": str(error)})
         except (EmailAlreadyUsedError, UserAlreadyExistsError) as error:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT, detail=str(error)
@@ -3831,7 +3847,7 @@ def create_app(
                 "name": "NLP Agent Backend",
                 "api": "/api/v1",
                 "websocket": "/ws/v1",
-                "docs": "/api/docs",
+                **({"docs": "/api/docs"} if enable_api_docs else {}),
             }
 
     return app

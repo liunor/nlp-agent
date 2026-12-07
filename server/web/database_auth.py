@@ -13,10 +13,8 @@ import hashlib
 import hmac
 import secrets
 import uuid
-from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -25,7 +23,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import joinedload
 
-from configs.settings import auth_env_bool, auth_env_int, auth_session_ttl_s
+from configs.settings import auth_env_bool, auth_env_int, auth_session_ttl_s, settings
 from server.infrastructure.mysql.models import (
     SessionModel,
     UserModel,
@@ -34,6 +32,7 @@ from server.infrastructure.mysql.models import (
 )
 from server.user.service import PasswordHasherSingleton
 from server.sandbox.service import sandbox_lifecycle_service
+from server.web.login_budget import LoginAttemptBudget
 from server.web.auth import AuthenticationError, CsrfRejectedError, OriginRejectedError
 
 
@@ -65,26 +64,6 @@ class DatabaseSessionClaims:
         return int(self.expires_at.replace(tzinfo=timezone.utc).timestamp())
 
 
-class _RateLimiter:
-    def __init__(self, max_attempts: int, window_s: int) -> None:
-        self.max_attempts = max(1, int(max_attempts))
-        self.window_s = max(1, int(window_s))
-        self._failures: dict[str, deque[float]] = defaultdict(deque)
-
-    def allowed(self, key: str) -> bool:
-        now = monotonic()
-        failures = self._failures[key]
-        while failures and now - failures[0] >= self.window_s:
-            failures.popleft()
-        return len(failures) < self.max_attempts
-
-    def record_failure(self, key: str) -> None:
-        self._failures[key].append(monotonic())
-
-    def clear(self, key: str) -> None:
-        self._failures.pop(key, None)
-
-
 class DatabaseSessionAuth:
     """MySQL-backed authentication and same-origin/CSRF policy."""
 
@@ -98,6 +77,9 @@ class DatabaseSessionAuth:
         idle_timeout_s: int = 900,
         max_login_attempts: int = 5,
         rate_window_s: int = 300,
+        max_ip_login_attempts: int | None = None,
+        ip_rate_window_s: int | None = None,
+        require_shared_budget: bool = False,
     ) -> None:
         self.cookie_name = cookie_name
         self.ttl_s = min(max(int(ttl_s), 300), 604_800)
@@ -107,40 +89,16 @@ class DatabaseSessionAuth:
             item.rstrip("/").lower() for item in (allowed_origins or []) if item
         }
         self._hasher = PasswordHasherSingleton.get()
-        self._username_rate_limiter = _RateLimiter(max_login_attempts, rate_window_s)
-        self._client_rate_limiter = _RateLimiter(max_login_attempts, rate_window_s)
-        self._redis = None
-        self._rate_prefix = "nlp-agent:auth-login:"
+        self._password_verifications = asyncio.Semaphore(2)
+        self._login_budget = LoginAttemptBudget(
+            max_login_attempts, rate_window_s,
+            max_login_attempts if max_ip_login_attempts is None else max_ip_login_attempts,
+            rate_window_s if ip_rate_window_s is None else ip_rate_window_s,
+            require_shared=require_shared_budget,
+        )
 
     def set_redis_client(self, redis_client: Any | None) -> None:
-        """Use the shared Redis limiter when the deployment provides Redis."""
-        self._redis = redis_client
-
-    async def _rate_allowed(self, username: str, client_key: str) -> bool:
-        if self._redis is None:
-            return self._username_rate_limiter.allowed(username) and self._client_rate_limiter.allowed(client_key)
-        for key in (f"{self._rate_prefix}user:{username}", f"{self._rate_prefix}ip:{client_key}"):
-            value = await self._redis.get(key)
-            if value is not None and int(value) >= self._username_rate_limiter.max_attempts:
-                return False
-        return True
-
-    async def _rate_failure(self, username: str, client_key: str) -> None:
-        if self._redis is None:
-            self._username_rate_limiter.record_failure(username)
-            self._client_rate_limiter.record_failure(client_key)
-            return
-        for key in (f"{self._rate_prefix}user:{username}", f"{self._rate_prefix}ip:{client_key}"):
-            count = await self._redis.incr(key)
-            if int(count) == 1:
-                await self._redis.expire(key, self._username_rate_limiter.window_s)
-
-    async def _rate_clear(self, username: str, client_key: str) -> None:
-        if self._redis is None:
-            self._username_rate_limiter.clear(username)
-            self._client_rate_limiter.clear(client_key)
-            return
-        await self._redis.delete(f"{self._rate_prefix}user:{username}", f"{self._rate_prefix}ip:{client_key}")
+        self._login_budget.redis = redis_client
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "DatabaseSessionAuth":
@@ -152,8 +110,13 @@ class DatabaseSessionAuth:
             secure=auth_env_bool("NLP_AGENT_AUTH_COOKIE_SECURE", bool(config.get("cookie_secure", True))),
             allowed_origins=list(config.get("allowed_origins", [])),
             idle_timeout_s=auth_env_int("NLP_AGENT_AUTH_IDLE_TIMEOUT_S", 900),
+            require_shared_budget=bool(settings.NLP_AGENT_REDIS_URL.strip()),
             max_login_attempts=auth_env_int("NLP_AGENT_AUTH_MAX_LOGIN_ATTEMPTS", 5),
             rate_window_s=auth_env_int("NLP_AGENT_AUTH_RATE_WINDOW_S", 300),
+            max_ip_login_attempts=auth_env_int("NLP_AGENT_AUTH_MAX_IP_LOGIN_ATTEMPTS",
+                                                auth_env_int("NLP_AGENT_AUTH_MAX_LOGIN_ATTEMPTS", 5)),
+            ip_rate_window_s=auth_env_int("NLP_AGENT_AUTH_IP_RATE_WINDOW_S",
+                                          auth_env_int("NLP_AGENT_AUTH_RATE_WINDOW_S", 300)),
         )
 
     @staticmethod
@@ -191,6 +154,26 @@ class DatabaseSessionAuth:
         except (VerifyMismatchError, VerificationError, ValueError, TypeError):
             return False
 
+    async def _verify_login_password(self, password_hash: str, password: str) -> bool:
+        await self._password_verifications.acquire()
+        try:
+            task = asyncio.create_task(asyncio.to_thread(
+                self._verify_password, password_hash, password, self._hasher
+            ))
+        except BaseException:
+            self._password_verifications.release()
+            raise
+
+        def finished(result: asyncio.Task[bool]) -> None:
+            # Cancelling an HTTP request cannot cancel a running hash thread.
+            # Hold its slot until the actual job finishes, including on errors.
+            self._password_verifications.release()
+            if not result.cancelled():
+                result.exception()
+
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
     async def login(
         self,
         factory: async_sessionmaker[AsyncSession],
@@ -201,20 +184,32 @@ class DatabaseSessionAuth:
         previous_token: str | None = None,
         workspace_id: str | None = None,
     ) -> tuple[str, DatabaseSessionClaims]:
-        normalized = username.casefold()
-        if not await self._rate_allowed(normalized, client_key):
-            raise AuthenticationError("too many login attempts")
+        normalized = username.strip().casefold()
+
+        # Resolve the account before reserving a password check.
+        identity_criteria = (
+            (UserModel.username_lower == normalized)
+            | (UserModel.email_normalized == normalized)
+        )
+        async with factory.begin() as session:
+            candidate = await session.scalar(
+                select(UserModel).where(identity_criteria, UserModel.deleted_at.is_(None))
+            )
+            identity = f"account:{candidate.id}" if candidate is not None else f"unknown:{normalized}"
+            snapshot = ((candidate.id, candidate.password_hash)
+                        if candidate is not None and candidate.status == "active" else None)
+
+        attempt = await self._login_budget.reserve(identity, client_key)
+
+        # No DB connection or row lock is held while hashing or waiting for CPU.
+        if snapshot is None or not await self._verify_login_password(snapshot[1], password):
+            raise AuthenticationError("invalid credentials")
 
         async with factory.begin() as session:
-            # 主登录入口同时接受用户名与规范化邮箱。邮箱命中唯一的
-            # ``email_normalized`` 索引；预置/后台账号仍可用用户名登录。
-            identity_criteria = (
-                (UserModel.username_lower == normalized)
-                | (UserModel.email_normalized == normalized)
-            )
             user = await session.scalar(
                 select(UserModel)
                 .where(
+                    UserModel.id == snapshot[0],
                     identity_criteria,
                     UserModel.deleted_at.is_(None),
                 )
@@ -223,15 +218,11 @@ class DatabaseSessionAuth:
             valid = (
                 user is not None
                 and user.status == "active"
-                and await asyncio.to_thread(
-                    self._verify_password, user.password_hash, password, self._hasher
-                )
+                and hmac.compare_digest(user.password_hash, snapshot[1])
             )
             if not valid:
-                await self._rate_failure(normalized, client_key)
                 raise AuthenticationError("invalid credentials")
 
-            await self._rate_clear(normalized, client_key)
             now = _utc_now()
             user.last_login_at = now
             selected_workspace = await self._select_workspace(
@@ -262,7 +253,9 @@ class DatabaseSessionAuth:
             )
             session.add(row)
             await session.flush()
-            return token, self._claims(row, csrf_token=csrf_token)
+            claims = self._claims(row, csrf_token=csrf_token)
+        await self._login_budget.accept(attempt)
+        return token, claims
 
     async def _select_workspace(
         self,
