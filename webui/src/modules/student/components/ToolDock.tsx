@@ -199,8 +199,11 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
           setRuntimeAllowsNullTicket(isInMemory || value.runtime === undefined);
           setLeaseStatus(ready ? "ready" : "creating");
           const busy = value.pool_status === "busy";
+          const busyMessage = value.pool_reason === "sandbox_pool_runtime_limit"
+            ? "代码沙箱名额已满，正在等待可用环境。"
+            : "代码沙箱容量暂时不足，正在等待空位。";
           setLeaseNotice(ready ? "" : busy
-            ? "代码沙箱容量暂时不足，正在等待空位。"
+            ? busyMessage
             : "正在等待可用的代码环境；等待超过一分钟会停止自动申请。");
           setTimeline([{ id: Date.now(), label: ready ? "运行环境已就绪" : "等待可用的运行环境", detail: ready ? "已绑定当前会话。" : "环境正在准备或服务器暂时繁忙。" }]);
           if (!ready) retryTimer = window.setTimeout(acquireLease, busy ? 2_000 + Math.random() * 1_000 : 1_000);
@@ -262,7 +265,9 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
             updateRuntimeTicket(null);
             setRuntimeAllowsNullTicket(false);
             setLeaseStatus("error");
-            setLeaseNotice("代码环境的连接凭据已失效。请重试连接；重新登录后需再次打开代码环境。");
+            setLeaseNotice(status === 401
+              ? "登录已失效，请重新登录后再打开代码沙箱。"
+              : "代码环境连接已失效。请重试连接，编辑器中的代码会保留。");
           } else if ((status >= 400 && status < 500 && status !== 408 && status !== 429) || failures >= 4) {
             stopped = true;
             setLeaseNotice("暂时无法读取环境资源状态，已停止自动查询。");

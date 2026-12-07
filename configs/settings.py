@@ -104,6 +104,8 @@ class Settings(BaseSettings):
     NLP_AGENT_SANDBOX_WARM_POOL_READY_MIN: int = 1
     NLP_AGENT_SANDBOX_WARM_POOL_READY_MAX: int = 3
     NLP_AGENT_SANDBOX_RUNTIME_TOTAL_MAX: int = 4
+    # None enables a five-minute idle window in test only. Zero disables reclamation.
+    NLP_AGENT_SANDBOX_FILES_IDLE_RECLAIM_S: int | None = None
     NLP_AGENT_SANDBOX_HOST_RUNTIME_TOTAL_MAX: int = 4
     NLP_AGENT_SANDBOX_EXECUTION_CONCURRENCY_MAX: int = 2
     NLP_AGENT_SANDBOX_HOST_MEMORY_RESERVE_MB: int = 3072
