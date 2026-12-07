@@ -51,10 +51,9 @@ class Factory:
 @pytest.fixture
 def case():
     factory = Factory()
-    auth = DatabaseSessionAuth()
+    auth = DatabaseSessionAuth(max_login_attempts=41)
     auth._select_workspace = AsyncMock(return_value="fixture-workspace")
-    auth._rate_failure = AsyncMock()
-    auth._rate_clear = AsyncMock()
+    auth._login_budget.accept = AsyncMock()
     return auth, factory
 
 
@@ -116,8 +115,8 @@ async def test_credential_changes_during_hash_cannot_issue_session(case, monkeyp
     with pytest.raises(AuthenticationError):
         await auth.login(factory,"fixture-user","fixture-password")
     assert not factory.rows
-    auth._rate_clear.assert_not_awaited()
-    auth._rate_failure.assert_awaited_once()
+    auth._login_budget.accept.assert_not_awaited()
+    assert len(auth._login_budget._local[auth._login_budget.keys("account:fixture-user", "unknown")[0]]) == 1
 
 
 @pytest.mark.asyncio
@@ -141,8 +140,8 @@ async def test_wrong_password_records_failure_without_creating_session(case, mon
     with pytest.raises(AuthenticationError):
         await auth.login(factory,"fixture-user","wrong-password")
     assert not factory.rows
-    auth._rate_failure.assert_awaited_once()
-    auth._rate_clear.assert_not_awaited()
+    assert len(auth._login_budget._local[auth._login_budget.keys("account:fixture-user", "unknown")[0]]) == 1
+    auth._login_budget.accept.assert_not_awaited()
 
 
 @pytest.mark.asyncio

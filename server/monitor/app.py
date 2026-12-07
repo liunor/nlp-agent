@@ -26,9 +26,10 @@ from core.observability.runtime import TelemetryRuntime
 from core.observability.service import ObservabilityService
 from server.infrastructure.mysql import MySQLRuntime
 from server.rbac.service import rbac_service
-from server.web.auth import AuthenticationError, CsrfRejectedError, OriginRejectedError, SameOriginSessionAuth, SessionClaims
+from server.web.auth import AuthenticationError, CsrfRejectedError, LoginRateLimitError, OriginRejectedError, SameOriginSessionAuth, SessionClaims
 from server.web.contracts import LoginBody
 from server.web.database_auth import DatabaseSessionAuth, DatabaseSessionClaims
+from server.web.login_budget import LoginLimitUnavailable
 from server.monitor.reset import LocalRuntimeResetter
 from server.monitor.catalog import monitor_model_catalog
 from server.monitor.retention import enforce_manual_retention, monitor_retention_settings, run_monitor_retention
@@ -378,6 +379,16 @@ def create_monitor_app(
             write_access_dependency=write_access,
         )
     )
+
+    @app.exception_handler(LoginRateLimitError)
+    async def login_rate_limited(_request: Request, error: LoginRateLimitError):
+        response = _problem(429, "login_rate_limited", "Too many login attempts")
+        response.headers["Retry-After"] = str(error.retry_after_s)
+        return response
+
+    @app.exception_handler(LoginLimitUnavailable)
+    async def login_budget_unavailable(_request: Request, _error: LoginLimitUnavailable):
+        return _problem(503, "login_unavailable", "Login temporarily unavailable")
 
     @app.exception_handler(AuthenticationError)
     async def auth_error(_request: Request, _error: AuthenticationError):

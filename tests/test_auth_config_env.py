@@ -14,10 +14,11 @@ def test_database_auth_reads_session_config_from_environment(monkeypatch) -> Non
     monkeypatch.setenv("NLP_AGENT_AUTH_COOKIE_SECURE", "false")
 
     auth = DatabaseSessionAuth.from_config({})
+    (_, account_window_s), _ = auth._login_budget.limits
 
     assert auth.ttl_s == 28800
     assert auth.idle_timeout_s == 3600
-    assert auth._username_rate_limiter.window_s == 900
+    assert account_window_s == 900
     assert auth.secure is False
 
 

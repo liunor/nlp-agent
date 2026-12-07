@@ -1,107 +1,93 @@
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 import os
-import uuid
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
 
 from server.web.auth import AuthenticationError, LoginRateLimitError, SameOriginSessionAuth
-from server.web.database_auth import DatabaseSessionAuth, _RateLimiter
+from server.web.database_auth import DatabaseSessionAuth
+from server.web.login_budget import LoginAttemptBudget, LoginLimitUnavailable
 
 
 @pytest.mark.asyncio
-async def test_other_account_on_school_ip_survives_five_distinct_failures():
-    auth = DatabaseSessionAuth(max_login_attempts=5, max_ip_login_attempts=100, rate_window_s=900)
-    for i in range(5):
-        await auth._rate_failure(f"learner-{i}", "198.51.100.20")
-    assert await auth._rate_allowed("another-learner", "198.51.100.20")
+async def test_concurrent_login_reserves_only_five_password_checks_for_one_account(monkeypatch):
+    class Factory:
+        @asynccontextmanager
+        async def begin(self):
+            yield self
+
+        async def scalar(self, _query):
+            return SimpleNamespace(id="fixture", status="active", password_hash="fixture-hash")
+
+    auth = DatabaseSessionAuth(max_login_attempts=5, max_ip_login_attempts=100)
+    hash_calls = 0
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def verify(*_args):
+        nonlocal hash_calls
+        hash_calls += 1
+        if hash_calls == 5:
+            started.set()
+        await finish.wait()
+        return False
+
+    monkeypatch.setattr(auth, "_verify_login_password", verify)
+    tasks = [asyncio.create_task(
+        auth.login(Factory(), "fixture" if n % 2 else "Fixture@Example.com", "fixture-password",
+                   client_key=f"192.0.2.{n + 1}")
+    ) for n in range(12)]
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+    finally:
+        finish.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert hash_calls == 5
+    assert sum(type(result) is AuthenticationError for result in results) == 5
+    assert sum(isinstance(result, LoginRateLimitError) for result in results) == 7
 
 
 @pytest.mark.asyncio
-async def test_username_limit_still_applies_across_different_ips():
-    auth = DatabaseSessionAuth(max_login_attempts=5, max_ip_login_attempts=100, rate_window_s=900)
-    for i in range(5):
-        await auth._rate_failure("learner", f"198.51.100.{i+1}")
-    assert not await auth._rate_allowed("learner", "203.0.113.8")
-    assert await auth._rate_allowed("different-learner", "203.0.113.8")
+async def test_success_only_releases_own_reservation_and_shared_source_is_bounded():
+    budget = LoginAttemptBudget(5, 300, 3, 900)
+    await budget.reserve("account:fixture", "same-source")
+    success = await budget.reserve("account:fixture", "same-source")
+    await budget.accept(success)
+    await budget.reserve("account:other", "same-source")
+    await budget.reserve("account:third", "same-source")
+    with pytest.raises(LoginRateLimitError):
+        await budget.reserve("account:additional", "same-source")
+    await budget.reserve("account:additional", "different-source")
 
 
 @pytest.mark.asyncio
-async def test_ip_budget_still_bounds_many_account_failures():
-    auth = DatabaseSessionAuth(max_login_attempts=5, max_ip_login_attempts=7, rate_window_s=900)
-    for i in range(7):
-        await auth._rate_failure(f"learner-{i}", "198.51.100.20")
-    assert not await auth._rate_allowed("new-account", "198.51.100.20")
-    assert await auth._rate_allowed("new-account", "203.0.113.8")
+async def test_window_expiry_and_shared_store_requirement(monkeypatch):
+    import server.web.login_budget as module
 
-
-@pytest.mark.asyncio
-async def test_success_clears_only_its_username_and_keeps_shared_ip_budget():
-    auth = DatabaseSessionAuth(max_login_attempts=2, max_ip_login_attempts=4)
-    await auth._rate_failure("alice", "198.51.100.20")
-    await auth._rate_failure("alice", "198.51.100.20")
-    await auth._rate_clear("alice", "198.51.100.20")
-    assert await auth._rate_allowed("alice", "198.51.100.20")
-    await auth._rate_failure("bob", "198.51.100.20")
-    await auth._rate_failure("carol", "198.51.100.20")
-    assert not await auth._rate_allowed("different-account", "198.51.100.20")
-
-
-def test_retry_after_expires_and_handles_overlapping_attempts(monkeypatch):
     now = [0.0]
-    monkeypatch.setattr("server.web.database_auth.monotonic", lambda: now[0])
-    limiter = _RateLimiter(2, 10)
-    limiter.record_failure("key")
-    now[0] = 2.0
-    limiter.record_failure("key")
-    now[0] = 3.0
-    limiter.record_failure("key")
-    assert limiter.retry_after("key") == 9
-    now[0] = 10.0
-    assert limiter.retry_after("key") == 2
-    now[0] = 12.0
-    assert limiter.allowed("key")
+    monkeypatch.setattr(module, "monotonic", lambda: now[0])
+    budget = LoginAttemptBudget(1, 5, 2, 10)
+    await budget.reserve("account:x", "source")
+    with pytest.raises(LoginRateLimitError) as blocked:
+        await budget.reserve("account:x", "different-source")
+    assert blocked.value.retry_after_s == 5
+    now[0] = 5
+    await budget.reserve("account:x", "source")
+    with pytest.raises(LoginRateLimitError):
+        await budget.reserve("account:y", "source")
+    now[0] = 10
+    await budget.reserve("account:y", "source")
+    with pytest.raises(LoginLimitUnavailable):
+        await LoginAttemptBudget(1, 5, 2, 10, require_shared=True).reserve("account:x", "source")
 
 
 @pytest.mark.asyncio
-async def test_username_and_ip_windows_are_independent(monkeypatch):
-    now = [0.0]
-    monkeypatch.setattr("server.web.database_auth.monotonic", lambda: now[0])
-    auth = DatabaseSessionAuth(max_login_attempts=2, max_ip_login_attempts=2,
-                               rate_window_s=10, ip_rate_window_s=20)
-    await auth._rate_failure("alice", "198.51.100.20")
-    await auth._rate_failure("alice", "198.51.100.20")
-    now[0] = 11.0
-    assert await auth._rate_allowed("alice", "203.0.113.8")
-    assert await auth._rate_retry_after("new-account", "198.51.100.20") == 9
-    now[0] = 20.0
-    assert await auth._rate_allowed("alice", "198.51.100.20")
-
-
-def test_environment_can_configure_ip_limit_without_changing_account_limit(monkeypatch):
-    monkeypatch.setenv("NLP_AGENT_AUTH_MAX_LOGIN_ATTEMPTS", "5")
-    monkeypatch.setenv("NLP_AGENT_AUTH_RATE_WINDOW_S", "900")
-    monkeypatch.setenv("NLP_AGENT_AUTH_MAX_IP_LOGIN_ATTEMPTS", "120")
-    monkeypatch.setenv("NLP_AGENT_AUTH_IP_RATE_WINDOW_S", "600")
-    auth = DatabaseSessionAuth.from_config({})
-    assert (auth._username_rate_limiter.max_attempts, auth._username_rate_limiter.window_s) == (5, 900)
-    assert (auth._client_rate_limiter.max_attempts, auth._client_rate_limiter.window_s) == (120, 600)
-
-
-@pytest.mark.asyncio
-async def test_limited_login_stops_before_any_database_operation():
-    auth = DatabaseSessionAuth(max_login_attempts=1)
-    await auth._rate_failure("learner", "198.51.100.20")
-    with pytest.raises(LoginRateLimitError) as exc:
-        await auth.login(None, "LEARNER", "irrelevant", client_key="198.51.100.20")
-    assert 1 <= exc.value.retry_after_s <= 300
-    assert isinstance(exc.value, AuthenticationError)
-
-
-@pytest.mark.asyncio
-async def test_api_rate_limit_is_429_with_retry_information():
+async def test_public_app_hides_docs_and_returns_http_429():
     from server.web.app import create_app
 
     class LimitedAuth(SameOriginSessionAuth):
@@ -112,6 +98,8 @@ async def test_api_rate_limit_is_429_with_retry_information():
                      allowed_hosts=["testserver"])
     app.state.gateway = SimpleNamespace(authorization_session_factory=None)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        for route in ("/api/docs", "/api/openapi.json", "/api/redoc", "/docs/oauth2-redirect"):
+            assert (await client.get(route)).status_code == 404
         response = await client.post("/api/v1/auth/login", json={"username": "learner", "password": "irrelevant"},
                                      headers={"Origin": "http://testserver"})
     assert response.status_code == 429
@@ -122,40 +110,27 @@ async def test_api_rate_limit_is_429_with_retry_information():
 
 
 @pytest.mark.asyncio
-async def test_real_redis_distinct_limits_ttl_and_success_behavior():
-    """Set TEST_AUTH_REDIS_URL only for an isolated rehearsal Redis instance."""
+async def test_shared_redis_reservation_is_atomic_across_workers():
     url = os.environ.get("TEST_AUTH_REDIS_URL")
     if not url:
-        pytest.skip("isolated Redis URL was not supplied")
+        pytest.skip("requires an isolated rehearsal Redis")
     from redis.asyncio import Redis
 
-    redis = Redis.from_url(url)
-    auth = DatabaseSessionAuth(max_login_attempts=2, max_ip_login_attempts=4,
-                               rate_window_s=60, ip_rate_window_s=120)
-    auth._rate_prefix = f"auth-ip-rehearsal:{uuid.uuid4().hex}:"
-    auth.set_redis_client(redis)
-    keys = set()
+    first, second = LoginAttemptBudget(5, 60, 100, 120), LoginAttemptBudget(5, 60, 100, 120)
+    first.redis = second.redis = redis = Redis.from_url(url)
+    identity, source = str(uuid4()), str(uuid4())
+    keys = first.keys(identity, source)
     try:
-        for name in ["alice", "alice", "bob", "carol"]:
-            keys.update(auth._rate_keys(name, "198.51.100.20"))
-        await auth._rate_failure("alice", "198.51.100.20")
-        await auth._rate_failure("alice", "198.51.100.20")
-        assert not await auth._rate_allowed("alice", "203.0.113.8")
-        assert await auth._rate_allowed("bob", "198.51.100.20")
-        user_key, ip_key = auth._rate_keys("alice", "198.51.100.20")
-        assert 1 <= await redis.ttl(user_key) <= 60
-        assert 61 <= await redis.ttl(ip_key) <= 120
-        await auth._rate_clear("alice", "198.51.100.20")
-        assert await redis.get(user_key) is None
-        assert int(await redis.get(ip_key)) == 2
-        await auth._rate_failure("bob", "198.51.100.20")
-        await auth._rate_failure("carol", "198.51.100.20")
-        assert not await auth._rate_allowed("new-account", "198.51.100.20")
-        assert await auth._rate_allowed("new-account", "203.0.113.8")
-        await redis.persist(ip_key)
-        assert await redis.ttl(ip_key) == -1
-        assert 1 <= await auth._rate_retry_after("new-account", "198.51.100.20") <= 120
-        assert await redis.ttl(ip_key) > 0
+        outcomes = await asyncio.gather(*(
+            (first if n % 2 else second).reserve(identity, source) for n in range(12)
+        ), return_exceptions=True)
+        accepted = [outcome for outcome in outcomes if not isinstance(outcome, BaseException)]
+        assert len(accepted) == 5
+        assert sum(isinstance(outcome, LoginRateLimitError) for outcome in outcomes) == 7
+        assert await redis.zcard(keys[0]) == await redis.zcard(keys[1]) == 5
+        assert 1 <= await redis.ttl(keys[0]) <= 60
+        await second.accept(accepted[0])
+        assert await redis.zcard(keys[0]) == await redis.zcard(keys[1]) == 4
     finally:
         await redis.delete(*keys)
         await redis.aclose()
