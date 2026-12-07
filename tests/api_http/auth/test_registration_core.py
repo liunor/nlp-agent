@@ -224,6 +224,7 @@ def test_email_wrong_expired_and_replayed_codes_are_rejected(
     assert _send_email(http_client, mysql_probe, wrong_email).status_code == 200
     wrong = _register(http_client, mysql_probe, email=wrong_email, email_code="000000")
     assert wrong.status_code == 400
+    assert _register(http_client, mysql_probe, email=wrong_email).status_code == 400
 
     expired_email = _unique_email()
     assert _send_email(http_client, mysql_probe, expired_email).status_code == 200

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import asyncio
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -13,6 +15,32 @@ from ..support.resources import create_user
 
 
 pytestmark = pytest.mark.api_core
+
+
+def test_login_budget_is_atomic_in_managed_redis(api_http_environment):
+    from redis.asyncio import Redis
+    from server.web.auth import LoginRateLimitError
+    from server.web.login_budget import LoginAttemptBudget
+
+    async def verify():
+        url = api_http_environment.env["NLP_AGENT_REDIS_URL"]
+        async with Redis.from_url(url) as first, Redis.from_url(url) as second:
+            budgets = [LoginAttemptBudget(5, 300, 100, 300, require_shared=True) for _ in range(2)]
+            budgets[0].redis, budgets[1].redis = first, second
+            account, source = uuid4().hex, uuid4().hex
+            keys = budgets[0].keys(account, source)
+            try:
+                results = await asyncio.gather(
+                    *(budgets[i % 2].reserve(account, source) for i in range(12)),
+                    return_exceptions=True,
+                )
+                assert sum(isinstance(value, LoginRateLimitError) for value in results) == 7
+                assert await first.zcard(keys[0]) == await second.zcard(keys[1]) == 5
+                assert 0 < await first.ttl(keys[0]) <= 300
+            finally:
+                await first.delete(*keys)
+
+    asyncio.run(verify())
 
 
 def test_wrong_password_is_rejected(

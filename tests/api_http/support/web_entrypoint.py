@@ -43,7 +43,9 @@ if os.environ.get("NLP_AGENT_API_HTTP_MCP_STUB") == "1":
     _developer_runtime.test_mcp_server = _stub_test_mcp_server
     _developer_runtime.reload_runtime = _stub_reload_runtime
 
-from server.web.app import app
+from server.web.app import create_app
+
+app = create_app(enable_api_docs=True)
 
 
 def _install_route_converter_metadata() -> None:
