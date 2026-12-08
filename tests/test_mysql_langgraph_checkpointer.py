@@ -34,7 +34,7 @@ async def test_mysql_transaction_retries_deadlocks_from_a_fresh_transaction():
 
 
 @pytest.mark.asyncio
-async def test_mysql_checkpoint_round_trip_and_idempotent_writes():
+async def test_mysql_checkpoint_round_trip_and_idempotent_writes(monkeypatch):
     url = os.environ.get("NLP_AGENT_DATABASE_URL")
     if not url:
         pytest.skip("requires NLP_AGENT_DATABASE_URL")
@@ -48,7 +48,7 @@ async def test_mysql_checkpoint_round_trip_and_idempotent_writes():
     config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": "", "workspace_id": workspace_id, "user_id": user_id}}
     checkpoint = {
         "v": 1, "id": "00000000-0000-0000-0000-000000000001", "ts": "2026-08-01T00:00:00Z",
-        "channel_values": {"messages": ["hello"]}, "channel_versions": {"messages": "1"},
+        "channel_values": {"messages": ["hello", "中文🌍", b"\xff\x00"]}, "channel_versions": {"messages": "1"},
         "versions_seen": {}, "updated_channels": ["messages"],
     }
     async with engine.begin() as connection:
@@ -93,6 +93,28 @@ async def test_mysql_checkpoint_round_trip_and_idempotent_writes():
             },
         )
 
+    from server.storage import quota as quota_module
+
+    full_reconciliations = 0
+    original_reconcile = quota_module._async_reconcile
+
+    async def count_reconciliations(*args, **kwargs):
+        nonlocal full_reconciliations
+        full_reconciliations += 1
+        return await original_reconcile(*args, **kwargs)
+
+    monkeypatch.setattr(quota_module, "_async_reconcile", count_reconciliations)
+
+    async def assert_ledger_matches_storage():
+        async with saver._sessions() as session:
+            measured, _ = await original_reconcile(session, user_id)
+            used, reserved = (await session.execute(text(
+                "SELECT core_used_bytes,core_reserved_bytes FROM nlp_storage_accounts "
+                "WHERE owner_user_id=:owner"
+            ), {"owner": user_id})).one()
+            assert used == measured
+            assert reserved == 0
+
     try:
         stored = await saver.aput(config, checkpoint, {"source": "input", "step": 1}, {"messages": "1"})
         await saver.aput_writes(stored, [("tasks", {"state": "pending"})], "task-1")
@@ -112,6 +134,14 @@ async def test_mysql_checkpoint_round_trip_and_idempotent_writes():
         )
         await saver.aput_writes(stored, [("__error__", {"attempt": 1})], "task-error")
         await saver.aput_writes(stored, [("__error__", {"attempt": 2})], "task-error")
+        await asyncio.gather(*(
+            saver.aput_writes(stored, [("tasks", {"state": "ignored"})], "task-1")
+            for _ in range(6)
+        ))
+        await asyncio.gather(*(
+            saver.aput(config, checkpoint, {"source": "input", "step": 1}, {"messages": "1"})
+            for _ in range(6)
+        ))
 
         conflicting = {
             "configurable": {
@@ -140,7 +170,7 @@ async def test_mysql_checkpoint_round_trip_and_idempotent_writes():
 
         restored = await saver.aget_tuple(stored)
         assert restored is not None
-        assert restored.checkpoint["channel_values"] == {"messages": ["hello"]}
+        assert restored.checkpoint["channel_values"] == checkpoint["channel_values"]
         assert restored.metadata["source"] == "input"
         pending = {
             (task_id, channel): value
@@ -153,6 +183,62 @@ async def test_mysql_checkpoint_round_trip_and_idempotent_writes():
             assert pending[(task_id, "first")] == {"task": index, "slot": 0}
             assert pending[(task_id, "second")] == {"task": index, "slot": 1}
         assert len(pending) == 50
+        await assert_ledger_matches_storage()
+        # Inserts, idempotent replay and parallel writes must not scan every
+        # historical checkpoint while holding the current Turn/global lock.
+        assert full_reconciliations == 1
+
+        await saver.aput(config, checkpoint, {"source": "input", "step": 1}, {"messages": "1"})
+        await assert_ledger_matches_storage()
+        assert full_reconciliations == 1
+
+        other_namespace = {"configurable": {**config["configurable"], "checkpoint_ns": "nested"}}
+        await saver.aput(other_namespace, checkpoint, {"source": "input", "step": 1}, {"messages": "1"})
+        await assert_ledger_matches_storage()
+        assert full_reconciliations == 1
+
+        expanded = {**checkpoint, "channel_values": {"messages": ["large" * 200]}}
+        await saver.aput(config, expanded, {"source": "input", "step": 1}, {"messages": "1"})
+        await assert_ledger_matches_storage()
+        assert full_reconciliations == 1
+
+        # A shrinking overwrite still uses the full reconciliation path:
+        # finalize's incremental API only accepts nonnegative additions.
+        await saver.aput(config, checkpoint, {"source": "input", "step": 1}, {"messages": "1"})
+        await assert_ledger_matches_storage()
+        assert full_reconciliations == 2
+
+        await saver.aput_writes(stored, [("__error__", "large" * 200)], "task-error")
+        await assert_ledger_matches_storage()
+        assert full_reconciliations == 2
+        await saver.aput_writes(stored, [("__error__", "small")], "task-error")
+        await assert_ledger_matches_storage()
+        assert full_reconciliations == 3
+
+        # An underestimated reservation must still fail against the measured
+        # final delta, rolling back payload rows and the reservation together.
+        async with engine.begin() as connection:
+            await connection.execute(text(
+                "UPDATE nlp_storage_accounts SET core_quota_override_bytes=core_used_bytes+20 "
+                "WHERE owner_user_id=:owner"
+            ), {"owner": user_id})
+        original_reserve = quota_module.AsyncStorageQuota.reserve
+
+        async def underestimate(self, bucket, _amount_bytes, **kwargs):
+            return await original_reserve(self, bucket, 1, **kwargs)
+
+        rejected = {
+            **expanded,
+            "id": "00000000-0000-0000-0000-000000000003",
+        }
+        with monkeypatch.context() as context:
+            context.setattr(quota_module.AsyncStorageQuota, "reserve", underestimate)
+            with pytest.raises(quota_module.StorageQuotaExceeded):
+                await saver.aput(config, rejected, {"source": "input", "step": 2}, {"messages": "new"})
+        await assert_ledger_matches_storage()
+        assert await saver.aget_tuple({"configurable": {
+            **config["configurable"], "checkpoint_id": rejected["id"],
+        }}) is None
     finally:
         async with engine.begin() as connection:
             await connection.execute(text("DELETE FROM nlp_langgraph_checkpoint_writes WHERE thread_id = :thread_id"), {"thread_id": thread_id})
