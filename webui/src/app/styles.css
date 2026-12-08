@@ -238,11 +238,6 @@ button { color: inherit; }
 .spin { animation: spin 1s linear infinite; }
 
 @keyframes spin { to { transform: rotate(360deg); } }
-.network-loading-backdrop { z-index: 90; }
-.network-loading-dialog { position: fixed; z-index: 91; top: 50%; left: 50%; display: grid; justify-items: center; gap: 14px; width: min(90vw, 330px); padding: 24px; transform: translate(-50%, -50%); border: 1px solid var(--border); border-radius: 16px; background: var(--bg); color: var(--fg); box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
-.network-loading-dialog h2 { margin: 0; font-size: 16px; }
-.network-loading-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
-@media (prefers-reduced-motion: reduce) { .network-loading-dialog .boot-orbit { animation: none; } }
 @keyframes pulse { 50% { opacity: .25; transform: scale(.8); } }
 @keyframes blink { 50% { opacity: 0; } }
 
