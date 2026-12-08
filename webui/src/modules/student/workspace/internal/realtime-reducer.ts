@@ -65,7 +65,7 @@ function toolDetail(event: ServerEvent): string | undefined {
   return detail;
 }
 
-function quotaErrorMessage(event: ServerEvent): string | undefined {
+function userRequestErrorMessage(code: string): string | undefined {
   const messages: Record<string, string> = {
     quota_daily_exhausted: "今日额度已用尽",
     quota_weekly_exhausted: "本周额度已用尽",
@@ -75,9 +75,12 @@ function quotaErrorMessage(event: ServerEvent): string | undefined {
     quota_model_not_allowed: "当前模型不在可用额度范围内",
     quota_policy_not_found: "暂未配置可用额度策略，请联系开发者",
     admission_denied: "额度校验暂时无法完成，请稍后重试",
+    storage_quota_exceeded: "账户存储空间已达上限，请清理后重试。",
+    model_quota_exceeded: "模型额度不足，暂时无法提交任务。",
+    forbidden: "当前账号没有权限完成此请求。",
+    session_expired: "登录已失效，请重新登录。",
   };
-  const code = typeof event.payload.code === "string" ? event.payload.code : "";
-  return messages[code] ?? undefined;
+  return Object.hasOwn(messages, code) ? messages[code] : undefined;
 }
 
 function reconcileCompletedContent(streamed: string, final: string): string {
@@ -233,9 +236,14 @@ export function createRealtimeEventHandler({
         void loadSessions();
         return;
       }
+      const code = typeof event.payload.code === "string" && event.payload.code.trim() ? event.payload.code : "request_failed";
+      const message = typeof event.payload.message === "string" && event.payload.message.trim() ? event.payload.message : "";
+      const recover = code === "internal_error" || code === "gateway_unavailable" || (code === "request_failed" && !message);
+      if (recover && event.session_id && event.session_id !== activeSessionRef.current) return;
       setRequestError({
-        code: typeof event.payload.code === "string" && event.payload.code.trim() ? event.payload.code : "request_failed",
-        message: quotaErrorMessage(event) ?? (typeof event.payload.message === "string" && event.payload.message.trim() ? event.payload.message : "请求未能提交，请稍后重试。"),
+        code,
+        message: userRequestErrorMessage(code) ?? (message || "请求未能提交，请稍后重试。"),
+        ...(recover ? { recoverySessionId: activeSessionRef.current } : {}),
       });
       return;
     }
@@ -285,10 +293,20 @@ export function createRealtimeEventHandler({
     if (!event.session_id || event.session_id !== activeSessionRef.current || !event.turn_id) return;
     if (event.type === "stream.gap") void loadTurns(event.session_id);
     if (event.type === "chat.cancelled") cancelledTurnIds?.current.add(event.turn_id);
+    const wasInFlight = inFlightTurnIds.current.has(event.turn_id);
     if (["chat.completed", "chat.message.completed", "chat.error", "chat.cancelled"].includes(event.type)) {
       inFlightTurnIds.current.delete(event.turn_id);
     }
     const cancellationRequested = cancelledTurnIds?.current.has(event.turn_id) ?? false;
+    if (event.type === "chat.error" && wasInFlight && !cancellationRequested) {
+      const code = String(event.payload.code ?? event.payload.error_kind ?? "chat_failed");
+      const knownMessage = userRequestErrorMessage(code);
+      setRequestError({
+        code,
+        message: knownMessage ?? "讲解已中断，请稍后重试。",
+        ...(!knownMessage && !code.startsWith("quota_") ? { recoverySessionId: event.session_id } : {}),
+      });
+    }
     if ((event.type === "chat.completed" || event.type === "chat.message.completed") && cancellationRequested) return;
     if (event.type === "chat.completed" && typeof event.payload.content === "string") {
       updateSessionMeta(event.session_id, {

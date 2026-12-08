@@ -3,6 +3,36 @@ import type { ChatMessage, LearningPreferences, ServerEvent } from "@/shared/typ
 import { createRealtimeEventHandler } from "./realtime-reducer";
 
 describe("realtime acknowledgement reconciliation", () => {
+  it("requests one network check for a live generic failure and keeps the partial answer", () => {
+    let messages: ChatMessage[] = [{
+      id: "turn-1:assistant", turnId: "turn-1", role: "assistant",
+      content: "已有回答", status: "running", createdAt: "2026-12-08T00:00:00Z",
+    }];
+    const setRequestError = vi.fn();
+    const handler = createRealtimeEventHandler({
+      socketRef: { current: null }, activeSessionRef: { current: "session-1" },
+      pendingRequests: { current: new Map() },
+      inFlightTurnIds: { current: new Set(["turn-1"]) },
+      setMessages: (update) => { messages = typeof update === "function" ? update(messages) : update; },
+      setActiveSessionId: vi.fn(), setRequestError, persistPreferences: vi.fn(),
+      updateSessionMeta: vi.fn(), loadSessions: vi.fn(), loadTurns: vi.fn(),
+    });
+    const failure: ServerEvent = {
+      v: "1", type: "chat.error", turn_id: "turn-1", session_id: "session-1",
+      timestamp: "2026-12-08T00:00:10Z", payload: { error_kind: "turn_failed" },
+    };
+
+    handler({ ...failure, session_id: "another-session" });
+    expect(setRequestError).not.toHaveBeenCalled();
+    handler(failure);
+    handler(failure);
+
+    expect(setRequestError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      code: "turn_failed", recoverySessionId: "session-1",
+    }));
+    expect(messages[0]).toMatchObject({ content: "已有回答", status: "failed" });
+  });
+
   it("keeps a rejected question visible and marks it unsent without changing other drafts", () => {
     let messages: ChatMessage[] = [
       { id: "request-1:user", turnId: "request-1", role: "user", content: "原来的问题", createdAt: "2026-10-29T00:00:00Z" },
@@ -23,6 +53,7 @@ describe("realtime acknowledgement reconciliation", () => {
     expect(messages[1].content).toBe("另一个问题");
     expect(messages[1].status).toBeUndefined();
     expect(setRequestError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("单次额度限制") }));
+    expect(setRequestError.mock.calls[0][0]).not.toHaveProperty("recoverySessionId");
   });
 
   it("keeps live deltas when status changes instead of overwriting them with stale HTTP history", () => {

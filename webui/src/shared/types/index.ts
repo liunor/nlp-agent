@@ -590,6 +590,7 @@ export interface ServerEvent {
 export interface RealtimeRequestError {
   code: string;
   message: string;
+  recoverySessionId?: string | null;
 }
 
 export interface LearningContext {

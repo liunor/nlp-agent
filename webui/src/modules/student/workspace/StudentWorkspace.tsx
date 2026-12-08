@@ -45,6 +45,7 @@ import {
 } from "@/modules/student/components/ToolDock";
 import type { FilesPanelPreviewRequest } from "@/modules/student/components/FilesPanel";
 import { LearningConfigNotice } from "@/modules/student/workspace/LearningConfigNotice";
+import { NetworkLoadingDialog } from "@/modules/student/workspace/NetworkLoadingDialog";
 import { getUnavailableLearningModes } from "@/modules/student/workspace/learning-config";
 import { useStudentWorkspace } from "@/modules/student/workspace/public";
 import { useSessionScrollRestoration } from "@/modules/student/workspace/hooks/useSessionScrollRestoration";
@@ -551,8 +552,12 @@ export function StudentWorkspace({
           {workspace.settingsError}
         </div>
       )}
+      {workspace.requestError?.recoverySessionId !== undefined &&
+        workspace.requestError.recoverySessionId === workspace.activeSessionId && (
+          <NetworkLoadingDialog onClose={workspace.clearRequestError} />
+        )}
       <LearningConfigNotice
-        requestError={workspace.requestError}
+        requestError={workspace.requestError?.recoverySessionId === undefined ? workspace.requestError : null}
         modeNotice={modeNotice}
         canManageTeaching={canManageTeaching}
         onNavigate={(path) => {
