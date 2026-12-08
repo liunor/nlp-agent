@@ -399,4 +399,21 @@ describe("sandbox titlebar layout", () => {
     expect(pdfFrameRule).toContain("min-height: 0");
     expect(pdfFrameRule).not.toContain("65vh");
   });
+
+  it("lets Office and iframe previews stretch through the full flex chain without 65vh whitespace", () => {
+    const officeRule = stylesheet.match(/\.office-file-canvas,\s*\.office-renderer-mount\s*\{([^}]*)\}/)?.[1] ?? "";
+    const docxFrameRule = stylesheet.match(/\.docx-file-frame\s*\{([^}]*)\}/)?.[1] ?? "";
+
+    expect(officeRule).toContain("display: flex");
+    expect(officeRule).toContain("flex-direction: column");
+    expect(officeRule).toContain("min-height: 0");
+    expect(officeRule).toContain("flex: 1 1 420px");
+    expect(officeRule).not.toContain("65vh");
+    expect(officeRule).not.toContain("min-height: 480px");
+
+    expect(docxFrameRule).toContain("min-height: 0");
+    expect(docxFrameRule).toContain("flex: 1 1 420px");
+    expect(docxFrameRule).not.toContain("65vh");
+    expect(docxFrameRule).not.toContain("min-height: 480px");
+  });
 });
