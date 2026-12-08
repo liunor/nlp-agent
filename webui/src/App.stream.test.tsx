@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const stream = vi.hoisted(() => {
   type MockSandboxLease = {
@@ -131,6 +131,32 @@ import { App } from "./App";
 const event = (type: string, payload: Record<string, unknown> = {}, timestamp = "2026-07-19T00:00:00Z") => ({ v: "1", type, timestamp, session_id: "session_1", turn_id: "turn_1", payload });
 
 describe("student stream rendering", () => {
+  it("opens the network spinner for a current failed explanation and preserves the answer", async () => {
+    const health = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+    try {
+      render(<App />);
+      fireEvent.change(await screen.findByRole("textbox", { name: "学习问题" }), { target: { value: "测试讲解" } });
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+      await waitFor(() => expect(stream.lastMessage()).toBe("测试讲解"));
+      const requestId = stream.lastRequestId();
+
+      act(() => {
+        stream.emit({ ...event("command.ack", { command: "chat.send" }), request_id: requestId });
+        stream.emit(event("chat.delta", { delta: "已生成的回答" }));
+        stream.emit(event("chat.error", { error_kind: "turn_failed" }));
+      });
+
+      const dialog = await screen.findByRole("dialog", { name: "网络正在加载…" });
+      expect(health).toHaveBeenCalledWith("/health/ready", expect.objectContaining({ cache: "no-store" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
+      expect(screen.queryByRole("dialog", { name: "网络正在加载…" })).not.toBeInTheDocument();
+      expect(screen.getByText("已生成的回答")).toBeVisible();
+      expect(stream.lastRequestId()).toBe(requestId);
+    } finally {
+      health.mockRestore();
+    }
+  });
+
   it("keeps the tools dock and theme controls with the restored school logo", async () => {
     render(<App />);
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import { api } from "@/platform/http/api";
+import { ApiError, api } from "@/platform/http/api";
 import { useOptionalAuth } from "@/platform/auth/AuthContext";
 import { StudentSocket } from "@/platform/realtime/client";
 import { clearImportedFiles } from "../../components/importedFiles";
@@ -38,6 +38,7 @@ export function useStudentWorkspace() {
     setLoadingMessages(Boolean(sessionId));
   }, []);
   const [requestError, setRequestError] = useState<RealtimeRequestError | null>(null);
+  const clearRequestError = useCallback(() => setRequestError(null), []);
   const handleRequestError = useCallback((message: string) => {
     setRequestError({ code: "session_error", message });
   }, []);
@@ -215,15 +216,25 @@ export function useStudentWorkspace() {
     if (!freshSession) setMessages([]);
     setLoadingMessages(Boolean(activeSessionId && !freshSession));
     socketRef.current?.setSession(activeSessionId);
+    let active = true;
     queueMicrotask(() => {
+      if (!active) return;
       if (activeSessionId && freshSessionIdsRef.current.delete(activeSessionId)) {
         setLoadingMessages(false);
-      } else if (activeSessionId) void loadTurns(activeSessionId).catch((reason) => setError(String(reason)));
+      } else if (activeSessionId) void loadTurns(activeSessionId).catch((reason: unknown) => {
+        if (!active || activeSessionRef.current !== activeSessionId) return;
+        if (reason instanceof TypeError || (reason instanceof ApiError && (reason.status === 408 || reason.status >= 500))) {
+          setRequestError({ code: "history_unavailable", message: "暂时无法读取学习记录。", recoverySessionId: activeSessionId });
+        } else {
+          setError(String(reason));
+        }
+      });
       else {
         setLoadingMessages(false);
       }
     });
-  }, [activeSessionId, freshSessionIdsRef, loadTurns]);
+    return () => { active = false; };
+  }, [activeSessionId, activeSessionRef, freshSessionIdsRef, loadTurns]);
 
   const { send, cancel } = useTurnSender({
     canSend: () => isSelectionReady(settings) && (!(modelProfiles[settings.model_profile]?.supported_levels?.length) || (modelProfiles[settings.model_profile]?.supported_levels ?? []).includes(settings.thinking_level)),
@@ -308,7 +319,7 @@ const authenticate = useCallback(async (username: string, password: string) => {
     bootStatus,
     error,
     requestError,
-    clearRequestError: () => setRequestError(null),
+    clearRequestError,
     dismissRejected: (id: string) => {
       if (activeSessionId) removeRejectedDraft(authenticatedUserId, activeSessionId, id);
       setMessages((current) => current.filter((message) => message.id !== id || message.status !== "failed"));

@@ -232,7 +232,7 @@ describe("MessageList session updates", () => {
     );
 
     expect(screen.getByText("已经生成的部分答案")).toBeVisible();
-    expect(screen.getByText(/已保留已生成内容/)).toBeVisible();
+    expect(screen.getByText("讲解已中断，已保留生成的内容。")).toHaveClass("muted-card");
     expect(screen.getByRole("button", { name: /已处理 5s/ })).toBeVisible();
   });
 
