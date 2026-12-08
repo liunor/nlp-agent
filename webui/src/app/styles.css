@@ -4972,9 +4972,9 @@ button { color: inherit; }
 .image-file-preview .image-file-viewport { width: 100%; min-height: 240px; height: 55vh; flex: 1 1 auto; background: var(--soft-bg); }
 .image-file-content { display: flex; width: 100%; min-height: 100%; align-items: center; justify-content: center; }
 .image-file-content img { display: block; max-width: 100%; max-height: 60vh; object-fit: contain; }
-.office-file-canvas, .office-renderer-mount { width: 100%; min-width: 0; min-height: 480px; height: 65vh; flex: 1 1 auto; overflow: hidden; background: #fff; color: #18181b; }
+.office-file-canvas, .office-renderer-mount { display: flex; width: 100%; min-width: 0; min-height: 0; flex: 1 1 420px; flex-direction: column; overflow: hidden; background: #fff; color: #18181b; }
 .office-file-canvas[hidden] { display: none; }
-.docx-file-frame { display: block; width: 100%; min-height: 480px; height: 65vh; flex: 1 1 auto; border: 0; background: #fff; }
+.docx-file-frame { display: block; width: 100%; min-height: 0; flex: 1 1 420px; border: 0; background: #fff; }
 .file-pdf-frame { display: block; width: 100%; min-height: 0; flex: 1 1 420px; border: 0; background: #fff; }
 .local-file-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; color: var(--muted); font-size: 11px; }
 .file-reader-mode { align-self: flex-start; margin: 6px 10px; }

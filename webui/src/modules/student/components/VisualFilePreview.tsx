@@ -90,7 +90,7 @@ export function OfficeFilePreview({ source, name, kind }: { source: File | strin
         const style = frame.contentDocument!.createElement("style");
         style.textContent = `
           html, body { margin: 0; width: 100%; }
-          .docx-wrapper { box-sizing: border-box; width: 100%; padding: 12px !important; background: #f4f4f5 !important; }
+          .docx-wrapper { box-sizing: border-box; width: 100%; min-height: 100vh; padding: 12px !important; background: #f4f4f5 !important; }
           .docx-wrapper > section.docx { box-sizing: border-box; width: 100% !important; min-height: 0 !important; margin: 0 0 12px; padding: clamp(16px, 3vw, 40px) !important; overflow-wrap: anywhere; }
           section.docx article { min-width: 0; }
           section.docx article * { max-width: 100% !important; box-sizing: border-box; }
