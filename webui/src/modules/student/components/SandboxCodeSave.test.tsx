@@ -8,11 +8,15 @@ vi.mock("@/platform/http/api",()=>({api:{uploadStorageFile:vi.fn()}}));
 afterEach(()=>vi.clearAllMocks());
 it.each(["cloud","local"])("saves the source snapshot with its chosen filename to %s",async location=>{
  vi.mocked(api.uploadStorageFile).mockResolvedValue({} as never);
- render(<SandboxCodeSave request={{id:1,source:"print(42)"}} workspaceId="w" filename="lesson.py" onSaved={vi.fn()}/>);
+ const source="print('你好，世界 🌍')";
+ render(<SandboxCodeSave request={{id:1,source}} workspaceId="w" filename="lesson.py" onSaved={vi.fn()}/>);
  fireEvent.click(screen.getByRole("button",{name:location==="cloud"?"文件空间":"本地文件"}));
  const dialog=screen.getByRole("dialog",{name:"保存代码"});fireEvent.change(within(dialog).getByRole("textbox"),{target:{value:"作业"}});fireEvent.click(within(dialog).getByRole("button",{name:"保存代码"}));
  await waitFor(()=>expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
- const file=location==="cloud"?vi.mocked(api.uploadStorageFile).mock.calls[0][0]:local.mock.calls[0][0];expect(await file.text()).toBe("print(42)");
+ const file=location==="cloud"?vi.mocked(api.uploadStorageFile).mock.calls[0][0]:local.mock.calls[0][0];expect(await file.text()).toBe(source);
+ // browser-fs-access derives showSaveFilePicker's accept key from File.type.
+ // Native pickers reject MIME parameters, including a charset suffix.
+ expect(file.type).toBe("text/x-python");
  if(location==="cloud"){expect(file.name).toBe("作业.py");expect(api.uploadStorageFile).toHaveBeenCalledWith(file,"w");}
 });
 it("retains cloud quota errors in the name dialog",async()=>{

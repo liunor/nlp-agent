@@ -12,7 +12,7 @@ export function SandboxCodeSave({ request, workspaceId, filename, onSaved }: { r
  if(request && request!==previous){setPrevious(request);setDestination(true);setNotice("");}
  const save=async(name:string)=>{
   const filename=/\.(py|pyw)$/i.test(name)?name:`${name}.py`;
-  const file=new File([request?.source??""],filename,{type:"text/x-python;charset=utf-8"});
+  const file=new File([request?.source??""],filename,{type:"text/x-python"});
   if(location==="cloud") {await api.uploadStorageFile(file,workspaceId);window.dispatchEvent(new Event("sandbox:files-changed"));}
   else {try {await fileSave(file,{fileName:filename,extensions:[".py",".pyw"],description:"Python 代码"});} catch(reason) {if(reason instanceof DOMException && reason.name==="AbortError"){setLocation(null);return;}throw reason;}}
   onSaved(filename);setNotice(`已保存到${location==="cloud"?"我的文件":"本地文件"}：${filename}`);
