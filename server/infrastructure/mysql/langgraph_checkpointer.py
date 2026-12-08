@@ -13,7 +13,7 @@ from langgraph.checkpoint.base import (
     get_checkpoint_id,
     get_checkpoint_metadata,
 )
-from sqlalchemy import and_, delete, desc, func, select
+from sqlalchemy import and_, delete, desc, func, or_, select
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -33,6 +33,16 @@ _T = TypeVar("_T")
 _RETRYABLE_MYSQL_TRANSACTION_ERRORS = frozenset({1205, 1213})
 _MYSQL_TRANSACTION_ATTEMPTS = 3
 _MYSQL_TRANSACTION_RETRY_BASE_S = 0.02
+
+
+async def _stored_payload_bytes(session: AsyncSession, statements: Sequence[Any]) -> int:
+    """Measure only the rows this checkpoint transaction can change."""
+    total = 0
+    for statement in statements:
+        # Use a current read: thread ownership checks may already have created
+        # a REPEATABLE READ snapshot before reserve() waited for the quota lock.
+        total += int(await session.scalar(statement.with_for_update()) or 0)
+    return total
 
 
 def _mysql_error_code(error: DBAPIError) -> int | None:
@@ -345,6 +355,28 @@ class MySQLCheckpointSaver(BaseCheckpointSaver):
                     resource_type="langgraph_checkpoint",
                     resource_key=f"{thread_id}:{namespace}:{checkpoint['id']}",
                 )
+                sizes = [select(
+                    func.coalesce(func.sum(
+                        func.octet_length(LangGraphCheckpointModel.checkpoint_blob)
+                        + func.octet_length(LangGraphCheckpointModel.metadata_blob)
+                    ), 0)
+                ).where(
+                    LangGraphCheckpointModel.thread_id == thread_id,
+                    LangGraphCheckpointModel.checkpoint_ns == namespace,
+                    LangGraphCheckpointModel.checkpoint_id == checkpoint["id"],
+                )]
+                if new_versions:
+                    sizes.append(select(func.coalesce(func.sum(
+                        func.octet_length(LangGraphCheckpointBlobModel.value_blob)
+                    ), 0)).where(
+                        LangGraphCheckpointBlobModel.thread_id == thread_id,
+                        LangGraphCheckpointBlobModel.checkpoint_ns == namespace,
+                        or_(*(and_(
+                            LangGraphCheckpointBlobModel.channel == channel,
+                            LangGraphCheckpointBlobModel.version == str(version),
+                        ) for channel, version in new_versions.items())),
+                    ))
+                previous_bytes = await _stored_payload_bytes(session, sizes)
                 checkpoint_claim = (
                     insert(LangGraphCheckpointModel)
                     .values(
@@ -430,7 +462,13 @@ class MySQLCheckpointSaver(BaseCheckpointSaver):
                     )
                     blob_row.value_type = value_type
                     blob_row.value_blob = value_blob
-                await quota.finalize(reservation, reconcile=True)
+                await session.flush()
+                delta = await _stored_payload_bytes(session, sizes) - previous_bytes
+                # The quota ledger is locked by reserve(). Count the exact
+                # changed rows, rather than all historical checkpoints while
+                # holding the Turn/global lock. Shrinks retain the existing
+                # full reconciliation because finalize accepts only additions.
+                await quota.finalize(reservation, actual_bytes=delta, reconcile=delta < 0)
 
         await _retry_mysql_transaction(put_once)
         return {
@@ -490,6 +528,18 @@ class MySQLCheckpointSaver(BaseCheckpointSaver):
                     resource_type="langgraph_checkpoint_write",
                     resource_key=f"{thread_id}:{namespace}:{checkpoint_id}:{task_id}",
                 )
+                sizes = [select(func.coalesce(func.sum(
+                    func.octet_length(LangGraphCheckpointWriteModel.value_blob)
+                ), 0)).where(
+                    LangGraphCheckpointWriteModel.thread_id == thread_id,
+                    LangGraphCheckpointWriteModel.checkpoint_ns == namespace,
+                    LangGraphCheckpointWriteModel.checkpoint_id == checkpoint_id,
+                    LangGraphCheckpointWriteModel.task_id == task_id,
+                    LangGraphCheckpointWriteModel.write_index.in_(
+                        [item[0] for item in prepared]
+                    ),
+                )]
+                previous_bytes = await _stored_payload_bytes(session, sizes)
                 for write_index, channel, value_type, value_blob in prepared:
                     claim = (
                         insert(LangGraphCheckpointWriteModel)
@@ -536,6 +586,8 @@ class MySQLCheckpointSaver(BaseCheckpointSaver):
                         write_row.value_type = value_type
                         write_row.value_blob = value_blob
                         write_row.task_path = task_path
-                await quota.finalize(reservation, reconcile=True)
+                await session.flush()
+                delta = await _stored_payload_bytes(session, sizes) - previous_bytes
+                await quota.finalize(reservation, actual_bytes=delta, reconcile=delta < 0)
 
         await _retry_mysql_transaction(put_writes_once)

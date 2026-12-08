@@ -100,7 +100,7 @@ def _event_payload(
 class DurableQuotaUsageReporter:
     """Persist every model attempt before allowing the caller to continue."""
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession], *, journal_directory: Path | str | None = None, preparation_timeout_s: float = 5.0, downstream_reporter: Any = None) -> None:
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession], *, journal_directory: Path | str | None = None, preparation_timeout_s: float = 15.0, downstream_reporter: Any = None) -> None:
         if preparation_timeout_s <= 0:
             raise ValueError("preparation deadline must be positive")
         self._session_factory = session_factory
