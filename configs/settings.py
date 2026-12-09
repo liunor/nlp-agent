@@ -87,7 +87,13 @@ class Settings(BaseSettings):
     # Timezone used to bucket teacher-analytics hour/weekday and peak-hour
     # distributions.  Fixed offset only (no DST); see gateway.analytics_time.
     NLP_AGENT_ANALYTICS_TIMEZONE: str = "Asia/Shanghai"
-    # In-process execution is deliberately opt-in.  It exists solely for
+    NLP_AGENT_SANDBOX_CLASSROOM_TASKS_ENABLED: bool = False
+    NLP_AGENT_SANDBOX_CLASSROOM_DRAIN_ONLY: bool = False
+    NLP_AGENT_SANDBOX_CLASSROOM_QUEUE_LIMIT: int = Field(default=40, ge=1, le=256)
+    NLP_AGENT_SANDBOX_CLASSROOM_MAX_WAIT_S: int = Field(default=60, ge=1, le=300)
+    NLP_AGENT_SANDBOX_CLASSROOM_HEAVY_SCRIPT_HASHES: str = ""
+    NLP_AGENT_SANDBOX_CLASSROOM_WARM_TARGET: int = Field(default=1, ge=0, le=16)
+    # In-process execution is deliberately opt-in. It exists solely for
     # Phase 1 local Workbench development and is unsafe for untrusted code.
     NLP_AGENT_SANDBOX_RUNTIME_MODE: str = "disabled"
     NLP_AGENT_SANDBOX_RUNTIME_BACKEND: str = "runsc"

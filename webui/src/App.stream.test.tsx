@@ -99,7 +99,7 @@ vi.mock("@/platform/http/api", () => ({
     createSession: vi.fn().mockResolvedValue({ session_id: "session_1", user_id: "user", workspace_id: "default", channel: "web" }),
     listTurns: stream.listTurns,
     deleteSession: vi.fn(), updateSettings: stream.updateSettings,
-    ensureSandboxLease: stream.ensureSandboxLease,
+classroomMode: async () => ({ enabled: false }),     ensureSandboxLease: stream.ensureSandboxLease,
     getSandboxUsage: stream.getSandboxUsage,
     executeSandbox: stream.executeSandbox,
     getLearningBookNavigation: stream.getLearningBookNavigation,
@@ -307,7 +307,7 @@ describe("student stream rendering", () => {
     expect(screen.getByRole("tab", { name: "代码沙箱" })).toBeVisible();
     expect(screen.getByText("Code Runner")).toBeVisible();
     expect(screen.getByText(/当前会话使用隔离运行环境/)).toBeVisible();
-    await waitFor(() => expect(stream.ensureSandboxLease).toHaveBeenCalledTimes(1));
+    expect(stream.ensureSandboxLease).not.toHaveBeenCalled();
   });
 
   it("keeps the sandbox execution controls disabled while the main chat is generating", async () => {
@@ -366,7 +366,7 @@ describe("student stream rendering", () => {
     expect(screen.getByRole("button", { name: "展开工具面板" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "还原工具面板" })).not.toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "沙箱代码" })).toHaveValue("import torch\nprint(torch.__version__)");
-    await waitFor(() => expect(stream.ensureSandboxLease).toHaveBeenCalledTimes(1));
+    expect(stream.ensureSandboxLease).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "关闭工具侧栏" }));
     fireEvent.click(screen.getByRole("button", { name: "打开工具侧栏" }));
@@ -410,6 +410,7 @@ describe("student stream rendering", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
     fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    fireEvent.click(screen.getByRole("button", { name: "运行代码" }));
     await waitFor(() => expect(stream.ensureSandboxLease).toHaveBeenCalledTimes(1));
 
     const editor = screen.getByRole("region", { name: "代码工作台" });
@@ -426,7 +427,6 @@ describe("student stream rendering", () => {
     expect(usage!.closest(".sandbox-workbench-titlebar")).toBeNull();
     expect(editor).toHaveTextContent("PyTorch 2.7.1 CPU");
 
-    fireEvent.click(screen.getByRole("button", { name: "运行代码" }));
     await waitFor(() => expect(editor).toHaveTextContent("48 ms"));
     expect(editor).toHaveTextContent("12 B");
   });

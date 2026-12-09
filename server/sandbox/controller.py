@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import base64
+import asyncio
 from datetime import UTC, datetime
 from time import perf_counter
 from pathlib import Path
@@ -21,7 +23,7 @@ from server.auth.dependencies import (
     get_db_session,
 )
 from server.web.database_auth import DatabaseSessionClaims
-from server.infrastructure.mysql.models import SandboxEnvironmentModel, SandboxExecutionModel, SandboxLeaseModel
+from server.infrastructure.mysql.models import SandboxArtifactModel, SandboxEnvironmentModel, SandboxExecutionModel, SandboxLeaseModel
 from configs.settings import settings
 from server.sandbox.gateway import SandboxGateway
 from server.sandbox.confirmation import SandboxConfirmationSigner
@@ -41,6 +43,7 @@ from .contracts import SandboxScope
 from .service import sandbox_lifecycle_service
 from .inmemory_runtime import InMemoryRuntime
 from .artifact_persistence import persist_runtime_artifacts
+from .tasks import TaskConflict, TaskQueueFull, cancel_task, get_task, submit_task
 
 
 router = APIRouter(prefix="/api/v1/sandbox", tags=["sandbox"])
@@ -53,6 +56,116 @@ sandbox_events = default_sandbox_event_store
 class ExecuteBody(BaseModel):
     source: str = Field(min_length=1, max_length=20_000)
     ticket: str | None = Field(default=None, max_length=2_048)
+
+
+class ClassroomInput(BaseModel):
+    file_id: str = Field(min_length=1, max_length=36)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class ClassroomSubmitBody(BaseModel):
+    request_key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+    source: str = Field(min_length=1, max_length=20_000)
+    inputs: list[ClassroomInput] = Field(default_factory=list, max_length=16)
+
+
+@router.get("/classroom-mode")
+async def classroom_mode(principal: Principal, claims: DatabaseClaims):
+    SandboxScope.from_authenticated_request(principal, claims)
+    return {"enabled": settings.NLP_AGENT_SANDBOX_CLASSROOM_TASKS_ENABLED
+            and not settings.NLP_AGENT_SANDBOX_CLASSROOM_DRAIN_ONLY}
+
+
+def _task_view(task):
+    if task is None:
+        raise HTTPException(404, "Classroom task not found.")
+    return {"task_id": task.id, "status": task.status, "output_truncated": task.output_truncated,
+            "cleanup_pending": task.cleanup_pending, "peak_memory_bytes": task.peak_memory_bytes}
+
+
+@router.post("/tasks", status_code=202)
+async def submit_classroom_task(body: ClassroomSubmitBody, db: DbSession, principal: Principal,
+                                claims: DatabaseClaims, _write_claims: WriteClaims):
+    if not settings.NLP_AGENT_SANDBOX_CLASSROOM_TASKS_ENABLED or settings.NLP_AGENT_SANDBOX_CLASSROOM_DRAIN_ONLY:
+        raise HTTPException(503, "Classroom task admission is closed.")
+    scope = SandboxScope.from_authenticated_request(principal, claims)
+    async def load_inputs():
+        from server.storage.service import StorageService
+        storage = StorageService(db, principal, scope.workspace_id)
+        snapshots = []
+        names = set()
+        remaining = 1024 * 1024
+        for selection in body.inputs:
+            item, path = await storage.download_path(selection.file_id)
+            if item.workspace_id != scope.workspace_id or item.owner_user_id != scope.owner_user_id:
+                raise HTTPException(404, "Input file unavailable.")
+            if item.sha256 != selection.sha256 or item.display_name in names:
+                raise HTTPException(409, "Input version changed or duplicate input name.")
+            if item.size_bytes > remaining:
+                raise HTTPException(413, "Classroom input exceeds 1 MiB.")
+            with path.open("rb") as stream:
+                data = await asyncio.to_thread(stream.read, remaining + 1)
+            if len(data) > remaining or hashlib.sha256(data).hexdigest() != selection.sha256:
+                raise HTTPException(409, "Input content changed.")
+            remaining -= len(data)
+            names.add(item.display_name)
+            snapshots.append({"name": item.display_name, "data": base64.b64encode(data).decode("ascii")})
+        return snapshots
+    try:
+        task = await submit_task(db, scope, request_key=body.request_key, source=body.source,
+                                 queue_limit=settings.NLP_AGENT_SANDBOX_CLASSROOM_QUEUE_LIMIT,
+                                 wait_seconds=settings.NLP_AGENT_SANDBOX_CLASSROOM_MAX_WAIT_S,
+                                 input_versions=tuple((item.file_id, item.sha256) for item in body.inputs),
+                                 load_inputs=load_inputs)
+    except TaskConflict as error:
+        raise HTTPException(409, str(error)) from error
+    except TaskQueueFull as error:
+        raise HTTPException(429, str(error), headers={"Retry-After": "2"}) from error
+    return _task_view(task)
+
+
+@router.get("/tasks/{task_id}")
+async def classroom_task(task_id: str, db: DbSession, principal: Principal, claims: DatabaseClaims,
+                         after_event_id: str | None = None):
+    scope = SandboxScope.from_authenticated_request(principal, claims)
+    view = _task_view(await get_task(db, scope, task_id))
+    view["events"] = await sandbox_events.replay(task_id, user_id=scope.owner_user_id, after_event_id=after_event_id)
+    if view["status"] == "completed":
+        artifacts = await db.scalars(select(SandboxArtifactModel).where(
+            SandboxArtifactModel.execution_id == task_id, SandboxArtifactModel.owner_user_id == scope.owner_user_id))
+        view["artifacts"] = [{"id": a.id, "name": Path(a.locator).name} for a in artifacts]
+    return view
+
+
+@router.post("/tasks/{task_id}/artifacts/{artifact_id}/save")
+async def save_classroom_artifact(task_id: str, artifact_id: str, db: DbSession, principal: Principal,
+                                  claims: DatabaseClaims, _write_claims: WriteClaims):
+    from io import BytesIO
+    from starlette.datastructures import UploadFile
+    from server.storage.service import StorageService
+    from .artifacts import artifact_expired
+    from .artifact_delivery import _read_artifact_bytes
+    scope = SandboxScope.from_authenticated_request(principal, claims)
+    _task_view(await get_task(db, scope, task_id))
+    artifact = await db.get(SandboxArtifactModel, artifact_id)
+    if (not artifact or artifact.execution_id != task_id or artifact.owner_user_id != scope.owner_user_id
+            or artifact_expired(artifact.expires_at)):
+        raise HTTPException(404, "Classroom artifact unavailable.")
+    root = settings.NLP_AGENT_SANDBOX_ARTIFACT_STORE_ROOT.strip()
+    if not root:
+        raise HTTPException(503, "Artifact storage unavailable.")
+    data = await asyncio.to_thread(_read_artifact_bytes, Path(root), artifact.locator)
+    if len(data) != artifact.size_bytes or hashlib.sha256(data).hexdigest() != artifact.sha256:
+        raise HTTPException(409, "Artifact content changed.")
+    upload = UploadFile(BytesIO(data), filename=Path(artifact.locator).name)
+    return await StorageService(db, principal, scope.workspace_id).create_file(upload, upload_key=f"classroom-{artifact.id}")
+
+
+@router.post("/tasks/{task_id}/cancel")
+async def cancel_classroom_task(task_id: str, db: DbSession, principal: Principal,
+                                claims: DatabaseClaims, _write_claims: WriteClaims):
+    scope = SandboxScope.from_authenticated_request(principal, claims)
+    return _task_view(await cancel_task(db, scope, task_id))
 
 
 class RuntimeTicketBody(BaseModel):

@@ -7,7 +7,7 @@ The HTTP application uses leases; a separately deployed Manager owns this class.
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import math
@@ -29,6 +29,7 @@ from server.infrastructure.mysql.models import (
 )
 
 from .contracts import SandboxCapacityError, SandboxScope, SandboxStartupError
+from .docker_runtime import DockerRuntimeAdapter
 from .faults import SandboxFaultInjector
 from .host_budget import host_budget_lock
 from .optimization import AdaptivePoolPolicy, host_capacity_blocker, refill_count
@@ -925,6 +926,52 @@ class WarmPoolManager:
         await self.destroy_runtime(runtime_id, reason="user.restart", refill=False)
         self._trace("sandbox.manager.reset.completed", runtime_id=runtime_id, trace_id=trace_id, span_id=span_id)
 
+    def classroom_execution_slot(self):
+        return self._execution_semaphore
+
+    async def refill_classroom_pool(self):
+        from server.infrastructure.mysql.models import SandboxTaskModel
+        async with host_budget_lock(settings.NLP_AGENT_SANDBOX_HOST_LOCK_FILE):
+            warm = await self._docker.classroom_warm_names()
+            for name in list(warm):
+                if not await self._docker.healthy(name):
+                    await self._docker.remove_classroom_runtime(name)
+                    warm.remove(name)
+            target = 0 if settings.NLP_AGENT_SANDBOX_CLASSROOM_DRAIN_ONLY else settings.NLP_AGENT_SANDBOX_CLASSROOM_WARM_TARGET
+            for name in warm[target:]:
+                await self._docker.remove_classroom_runtime(name)
+            if len(warm) >= target:
+                return
+            async with self._session_factory() as session:
+                if await session.scalar(select(SandboxTaskModel.id).where(
+                    SandboxTaskModel.status.in_(("queued", "preparing"))).limit(1)):
+                    return
+                counts = await self._counts(session)
+            if counts.total_count >= settings.NLP_AGENT_SANDBOX_RUNTIME_TOTAL_MAX or await self._host_capacity_blocker(total_count=counts.total_count):
+                return
+            reservation = await self._docker.create_classroom_runtime(
+                name=f"nova-warm-class-{settings.NLP_AGENT_SANDBOX_NAMESPACE.strip()}-{uuid4().hex}")
+            await self._docker.start_l1(reservation)
+
+    async def prepare_classroom_runtime(self, name: str) -> str | None:
+        """Register an unused container with Docker before releasing shared admission."""
+        if self._require_host_lock and not settings.NLP_AGENT_SANDBOX_HOST_LOCK_FILE.strip():
+            raise RuntimeError("Classroom host budget lock is required")
+        async with host_budget_lock(settings.NLP_AGENT_SANDBOX_HOST_LOCK_FILE):
+            for candidate in await self._docker.classroom_warm_names():
+                if await self._docker.healthy(candidate):
+                    await self._docker.bind_classroom_runtime(candidate, name)
+                    return name
+                await self._docker.remove_classroom_runtime(candidate)
+            async with self._session_factory() as session:
+                counts = await self._counts(session)
+            total = counts.total_count
+            if total >= settings.NLP_AGENT_SANDBOX_RUNTIME_TOTAL_MAX or await self._host_capacity_blocker(total_count=total):
+                return None
+            reservation = await self._docker.create_classroom_runtime(name=name)
+        await self._docker.start_l1(reservation)
+        return reservation
+
     async def run_scratch(
         self,
         *,
@@ -941,39 +988,27 @@ class WarmPoolManager:
         try:
             if self._require_host_lock and not settings.NLP_AGENT_SANDBOX_HOST_LOCK_FILE.strip():
                 raise RuntimeError("Sandbox Manager host capacity lock is required for scratch execution")
-            async with AsyncExitStack() as admission:
+            async with AsyncExitStack() as execution:
                 try:
                     async with asyncio.timeout(SCRATCH_ADMISSION_TIMEOUT_SECONDS):
-                        await admission.enter_async_context(self._execution_semaphore)
-                        await admission.enter_async_context(host_budget_lock(settings.NLP_AGENT_SANDBOX_HOST_LOCK_FILE))
+                        await execution.enter_async_context(self._execution_semaphore)
                 except TimeoutError as error:
                     raise RuntimeError("Sandbox code capacity is busy; retry after running code finishes.") from error
-                async with self._session_factory() as session:
-                    counts = await self._counts(session)
-                if counts.total_count >= settings.NLP_AGENT_SANDBOX_RUNTIME_TOTAL_MAX:
-                    raise RuntimeError("Sandbox runtime capacity is full; release an environment before retrying.")
-                blocker = await self._host_capacity_blocker(total_count=counts.total_count)
-                if blocker is not None:
-                    code, actual, threshold = blocker
-                    raise SandboxCapacityError(code, actual=actual, threshold=threshold)
-                # Scratch has no runtime row. Keep the shared host reservation
-                # until its --rm process (or cancellation cleanup) has ended.
-                # Reconcile uses the same lock and cannot mistake a running
-                # scratch for an orphan. No user's interactive kernel is reset.
-                files_options = {}
+                options = {}
                 if _file_scope is not None:
                     from server.storage.model_tools import authorize_file_context
                     async with self._session_factory() as db:
                         await authorize_file_context(db, {"configurable": dict(
                             thread_id="file-generation", user_id=_file_scope.owner_user_id,
                             workspace_id=_file_scope.workspace_id, auth_session_id=_file_scope.auth_session_id)})
-                    files_options["files_mount"] = await self._files_mounts.ensure(
+                    options["files_mount"] = await self._files_mounts.ensure(
                         _file_scope.owner_user_id, _file_scope.workspace_id)
+                if isinstance(self._docker, DockerRuntimeAdapter):
+                    options["reserve"] = self._reserve_scratch
+                else:
+                    await execution.enter_async_context(self._reserve_scratch())
                 result = await self._docker.run_scratch(
-                    source=source,
-                    timeout_seconds=timeout_seconds,
-                    output_limit_bytes=output_limit_bytes,
-                    **files_options,
+                    source=source, timeout_seconds=timeout_seconds, output_limit_bytes=output_limit_bytes, **options,
                 )
         except Exception as error:
             self._trace(
@@ -990,6 +1025,24 @@ class WarmPoolManager:
             status=result.get("status"),
         )
         return result
+
+    @asynccontextmanager
+    async def _reserve_scratch(self):
+        async with AsyncExitStack() as stack:
+            try:
+                async with asyncio.timeout(SCRATCH_ADMISSION_TIMEOUT_SECONDS):
+                    await stack.enter_async_context(host_budget_lock(settings.NLP_AGENT_SANDBOX_HOST_LOCK_FILE))
+            except TimeoutError as error:
+                raise RuntimeError("Sandbox code capacity is busy; retry after running code finishes.") from error
+            async with self._session_factory() as session:
+                counts = await self._counts(session)
+            if counts.total_count >= settings.NLP_AGENT_SANDBOX_RUNTIME_TOTAL_MAX:
+                raise RuntimeError("Sandbox runtime capacity is full; release an environment before retrying.")
+            blocker = await self._host_capacity_blocker(total_count=counts.total_count)
+            if blocker is not None:
+                code, actual, threshold = blocker
+                raise SandboxCapacityError(code, actual=actual, threshold=threshold)
+            yield
 
     async def generate_user_file(self, scope: SandboxScope, *, format: str,
                                  content: str, filename: str, request_key: str) -> dict:
@@ -1145,6 +1198,13 @@ class WarmPoolManager:
         if self._require_host_lock and not settings.NLP_AGENT_SANDBOX_HOST_LOCK_FILE.strip():
             raise RuntimeError("Sandbox Manager host capacity lock is required for reconciliation")
         async with host_budget_lock(settings.NLP_AGENT_SANDBOX_HOST_LOCK_FILE):
+            if isinstance(self._docker, DockerRuntimeAdapter):
+                for name, deadline in await self._docker.scratch_reservations():
+                    if deadline <= time.time():
+                        try:
+                            await self._docker.remove_classroom_runtime(name)
+                        except Exception as error:
+                            self._trace("sandbox.manager.scratch.cleanup_failed", error=type(error).__name__)
             actions = await self._reconcile_containers_locked()
         await self._retry_draining_runtimes()
         await self._destroy_unleased_assigned_runtimes()
@@ -1491,9 +1551,12 @@ class WarmPoolManager:
                 )
             )).all()
         )
+        scratch_count = (len(await self._docker.scratch_reservations())
+                         if isinstance(self._docker, DockerRuntimeAdapter) else 0)
         return self._Counts(
             ready_count=sum(state == RuntimeState.READY_UNBOUND for state in rows),
             creating_count=sum(state in {"creating", "created"} for state in rows),
             assigned_count=sum(state == RuntimeState.ASSIGNED for state in rows),
-            total_count=len(rows),
+            total_count=len(rows) + scratch_count + (await self._docker.classroom_runtime_count()
+                                    if settings.NLP_AGENT_SANDBOX_CLASSROOM_TASKS_ENABLED else 0),
         )

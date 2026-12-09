@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from configs.settings import settings
 from server.auth.dependencies import Principal, get_database_session_claims, get_db_session
-from server.infrastructure.mysql.models import SandboxArtifactModel
+from server.infrastructure.mysql.models import SandboxArtifactModel, SandboxTaskModel
 from server.web.database_auth import DatabaseSessionClaims
 
 from .artifact_delivery import build_artifact_response, issue_artifact_access_url
@@ -32,6 +32,11 @@ async def issue_artifact_access(artifact_id: str, request: Request, db: DbSessio
     expires_at = getattr(artifact, "expires_at", None)
     if artifact is None or artifact.owner_user_id != claims.user_id or principal.user_id != claims.user_id or artifact_expired(expires_at):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    execution_id = getattr(artifact, "execution_id", None)
+    if execution_id:
+        task = await db.get(SandboxTaskModel, execution_id)
+        if task is not None and task.workspace_id != claims.workspace_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
     origin = settings.NLP_AGENT_SANDBOX_ARTIFACT_ORIGIN.strip()
     if not origin:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Sandbox artifact origin is not configured.")

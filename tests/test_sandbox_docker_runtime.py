@@ -360,3 +360,36 @@ def test_writable_files_mount_has_kernel_size_ceiling(monkeypatch):
                     adapter.create_l1_command(name="rw-l1", files_mount="/bridge/u/w", files_max_bytes=1024)):
         assert "type=bind,source=/bridge/u/w,target=/files" in command
         assert command[command.index("--ulimit") + 1] == "fsize=1024:1024"
+
+
+async def test_scratch_reserves_under_lock_and_starts_outside_it(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from server.sandbox.docker_runtime import DockerRuntimeAdapter, DockerRuntimeConfig
+
+    adapter = DockerRuntimeAdapter(DockerRuntimeConfig(image="registry.example/nova@sha256:" + "3" * 64))
+    locked = False
+    commands = []
+
+    @asynccontextmanager
+    async def reserve():
+        nonlocal locked
+        locked = True
+        try:
+            yield
+        finally:
+            locked = False
+
+    async def spawn(*command, **kwargs):
+        commands.append(command)
+        assert locked == (command[1] == "create")
+        return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b'{"status":"completed"}', b"")))
+
+    monkeypatch.setattr("server.sandbox.docker_runtime.asyncio.create_subprocess_exec", spawn)
+    assert await adapter.run_scratch(source="print(1)", timeout_seconds=1, reserve=reserve) == {"status": "completed"}
+    create, start, destroy = commands
+    assert "nova.sandbox.managed=scratch/local" in create
+    assert any(label.startswith("nova.sandbox.scratch-deadline=") for label in create)
+    name = create[create.index("--name") + 1]
+    assert start == ("docker", "start", "-ai", name)
+    assert destroy == ("docker", "rm", "--force", name)

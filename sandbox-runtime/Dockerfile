@@ -16,6 +16,7 @@ RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin nova \
     && python -c "import numpy as np, torch; assert torch.__version__.split('+')[0] == '${PYTORCH_VERSION}'; assert torch.from_numpy(np.ones(1)).numpy()[0] == 1"
 
 COPY nova_runtime.py /opt/nova-runtime/nova_runtime.py
+COPY classroom_files.py /opt/nova-runtime/classroom_files.py
 COPY verify_profile.py matplotlibrc /opt/nova-runtime/
 
 USER 10001:10001

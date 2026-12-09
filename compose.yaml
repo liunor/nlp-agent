@@ -26,11 +26,13 @@ services:
     logging: *default-logging
     command: ["mysqld", "--max-connections=100"]
     environment:
+      NLP_AGENT_SANDBOX_ARTIFACT_STORE_ROOT: "${NLP_AGENT_SANDBOX_ARTIFACT_STORE_ROOT:-/app/classroom-artifacts}"
       MYSQL_DATABASE: ${NLP_AGENT_MYSQL_DATABASE:-nlp_agent}
       MYSQL_USER: ${NLP_AGENT_MYSQL_USER:-nlp_agent}
       MYSQL_PASSWORD: ${NLP_AGENT_MYSQL_PASSWORD:?Set NLP_AGENT_MYSQL_PASSWORD in .env}
       MYSQL_ROOT_PASSWORD: ${NLP_AGENT_MYSQL_ROOT_PASSWORD:?Set NLP_AGENT_MYSQL_ROOT_PASSWORD in .env}
     volumes:
+      - nova-classroom-artifacts:/app/classroom-artifacts
       - mysql-data:/var/lib/mysql
     restart: unless-stopped
     healthcheck:
@@ -179,6 +181,7 @@ services:
     env_file:
       - ${NOVA_ENV_FILE:-.env}
     environment:
+      NLP_AGENT_SANDBOX_ARTIFACT_STORE_ROOT: "${NLP_AGENT_SANDBOX_ARTIFACT_STORE_ROOT:-/app/classroom-artifacts}"
       NLP_AGENT_REDIS_URL: redis://redis:6379/0
       NLP_AGENT_GATEWAY_TRANSPORT: redis
       NLP_AGENT_SANDBOX_RUNTIME_MODE: docker
@@ -195,6 +198,7 @@ services:
       NLP_AGENT_DB_SYNC_MAX_OVERFLOW: "3"
       NLP_AGENT_DB_POOL_TIMEOUT_S: "5"
     volumes:
+      - nova-classroom-artifacts:/app/classroom-artifacts
       - /var/run/docker.sock:/var/run/docker.sock
       - "${NOVA_SANDBOX_HOST_LOCK_DIR:-/var/lock/nova-sandbox}:/run/nova-sandbox-lock:rw"
       - nova-logs:/app/logs
@@ -243,4 +247,5 @@ volumes:
   mysql-data:
   redis-data:
   nova-data:
+  nova-classroom-artifacts:
   nova-logs:

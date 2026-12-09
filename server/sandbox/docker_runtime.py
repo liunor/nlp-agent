@@ -8,10 +8,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import asyncio
+import codecs
 import json
 import os
 import re
 import shutil
+import time
 from uuid import uuid4
 
 from .contracts import SandboxScratchTimeoutError
@@ -224,6 +226,172 @@ class DockerRuntimeAdapter:
             raise RuntimeError(stderr.decode("utf-8", "replace").strip())
         return stdout.decode("utf-8", "replace").strip()
 
+    async def create_classroom_runtime(self, *, name: str) -> str:
+        command = list(self.create_command(name=name, claim_nonce=""))
+        command[1] = "create"
+        command.remove("--detach")
+        # Classroom processes have their own recovery ledger. Keep the global
+        # managed label for host admission, outside the interactive reconciler.
+        command[command.index(f"nova.sandbox.managed={self.config.namespace}")] = (
+            f"nova.sandbox.managed=classroom/{self.config.namespace}"
+        )
+        command.extend(["sleep", "infinity"])
+        process = await asyncio.create_subprocess_exec(
+            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await _communicate(process)
+        if process.returncode:
+            raise RuntimeError(stderr.decode("utf-8", "replace").strip())
+        return stdout.decode().strip()
+
+    async def scratch_reservations(self) -> list[tuple[str, int]]:
+        process = await asyncio.create_subprocess_exec(
+            "docker", "ps", "--all", "--format",
+            '{{.Names}} {{.Label "nova.sandbox.scratch-deadline"}}', "--filter",
+            f"label=nova.sandbox.managed=scratch/{self.config.namespace}",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await _communicate(process)
+        if process.returncode:
+            raise RuntimeError(stderr.decode("utf-8", "replace").strip())
+        reservations = []
+        for line in stdout.decode().splitlines():
+            name, _, deadline = line.partition(" ")
+            if not name.startswith("nova-scratch-") or not deadline.isdecimal():
+                raise RuntimeError("Invalid Scratch reservation metadata")
+            reservations.append((name, int(deadline)))
+        return reservations
+
+    async def classroom_runtime_count(self) -> int:
+        process = await asyncio.create_subprocess_exec(
+            "docker", "ps", "--all", "--quiet", "--filter",
+            f"label=nova.sandbox.managed=classroom/{self.config.namespace}",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await _communicate(process)
+        if process.returncode:
+            raise RuntimeError(stderr.decode("utf-8", "replace").strip())
+        return len(stdout.splitlines())
+
+    async def classroom_warm_names(self) -> list[str]:
+        prefix = f"nova-warm-class-{self.config.namespace}-"
+        process = await asyncio.create_subprocess_exec(
+            "docker", "ps", "--all", "--format", "{{.Names}}", "--filter",
+            f"label=nova.sandbox.managed=classroom/{self.config.namespace}",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await _communicate(process)
+        if process.returncode:
+            raise RuntimeError(stderr.decode("utf-8", "replace").strip())
+        return [name for name in stdout.decode().splitlines() if name.startswith(prefix)]
+
+    async def bind_classroom_runtime(self, clean_name: str, task_name: str) -> None:
+        process = await asyncio.create_subprocess_exec(
+            "docker", "rename", clean_name, task_name,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await _communicate(process)
+        if process.returncode:
+            raise RuntimeError(stderr.decode("utf-8", "replace").strip())
+
+    async def remove_classroom_runtime(self, name: str) -> None:
+        try:
+            await self.destroy(name)
+        except RuntimeError as error:
+            if "no such container" not in str(error).lower():
+                raise
+
+    async def classroom_peak_memory(self, runtime_id: str) -> int | None:
+        process = await asyncio.create_subprocess_exec(
+            "docker", "exec", runtime_id, "cat", "/sys/fs/cgroup/memory.peak",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await _communicate(process)
+        return int(stdout) if not process.returncode and stdout.strip().isdigit() else None
+
+    async def classroom_files(self, runtime_id: str, inputs: list | None = None):
+        process = await asyncio.create_subprocess_exec(
+            "docker", "exec", "-i", runtime_id, "python", "-I", "/opt/nova-runtime/classroom_files.py",
+            "collect" if inputs is None else "prepare", stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(
+                json.dumps(inputs).encode() if inputs is not None else b""), timeout=8)
+        finally:
+            if process.returncode is None:
+                await _kill_and_reap(process)
+        if process.returncode:
+            raise RuntimeError(stderr.decode("utf-8", "replace")[:512])
+        return json.loads(stdout) if inputs is None else None
+
+    async def execute_classroom_script(self, runtime_id: str, source: str, on_output, *, on_start,
+                                       timeout_seconds: int, output_limit_bytes: int) -> tuple[int, bool]:
+        """Feed a complete script via stdin. Docker's exit code is the control channel."""
+        process = await asyncio.create_subprocess_exec(
+            "docker", "exec", "-i", runtime_id, "python", "-I", "-u", "-X", "utf8",
+            "/opt/nova-runtime/classroom_files.py", "run",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        remaining = output_limit_bytes
+        truncated = False
+        buffered = []
+        finished = asyncio.Event()
+
+        async def drain(stream, name: str):
+            nonlocal remaining, truncated
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            while chunk := await stream.read(8192):
+                accepted = chunk[:remaining]
+                remaining -= len(accepted)
+                truncated |= len(accepted) != len(chunk)
+                if message := decoder.decode(accepted):
+                    buffered.append((name, message))
+            if tail := decoder.decode(b"", final=True):
+                buffered.append((name, tail))
+
+        async def flush():
+            while True:
+                batch = buffered[:]
+                buffered.clear()
+                for channel in ("stdout", "stderr"):
+                    message = "".join(value for stream, value in batch if stream == channel)
+                    if message:
+                        await on_output(channel, message)
+                if finished.is_set() and not buffered:
+                    return
+                try:
+                    await asyncio.wait_for(finished.wait(), timeout=0.1)
+                except TimeoutError:
+                    pass
+
+        async def read_output():
+            try:
+                async with asyncio.TaskGroup() as reading:
+                    reading.create_task(drain(process.stdout, "stdout"))
+                    reading.create_task(drain(process.stderr, "stderr"))
+            finally:
+                finished.set()
+
+        async def feed():
+            process.stdin.write(source.encode("utf-8"))
+            await process.stdin.drain()
+            process.stdin.close()
+
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                if await process.stdout.readline() != b"nova-classroom-ready\n":
+                    raise RuntimeError("Classroom interpreter did not become ready")
+                await on_start()
+                async with asyncio.TaskGroup() as streams:
+                    streams.create_task(feed())
+                    streams.create_task(read_output())
+                    streams.create_task(flush())
+                return await process.wait(), truncated
+        finally:
+            if process.returncode is None:
+                await _kill_and_reap(process)
+
     async def destroy(self, external_runtime_id: str) -> None:
         process = await asyncio.create_subprocess_exec(
             "docker", "rm", "--force", external_runtime_id,
@@ -340,6 +508,7 @@ class DockerRuntimeAdapter:
         timeout_seconds: int = DEFAULT_SANDBOX_RUNTIME_LIMITS.timeout_seconds,
         output_limit_bytes: int = DEFAULT_SANDBOX_RUNTIME_LIMITS.output_limit_bytes,
         files_mount: str | None = None,
+        reserve=None,
     ) -> dict[str, object]:
         """Run a model experiment in a fresh hardened process, never a user kernel."""
         if not 1 <= timeout_seconds <= 60:
@@ -366,6 +535,31 @@ class DockerRuntimeAdapter:
             command.extend(["--mount", f"type=bind,source={files_mount},target=/files"])
         command.extend(["--user", "10001:10001", self.config.image])
         command.extend(("python", "/opt/nova-runtime/nova_runtime.py", "scratch", "--timeout-seconds", str(timeout_seconds), "--output-limit-bytes", str(output_limit_bytes)))
+        if reserve is not None:
+            command[1] = "create"
+            command.remove("--rm")
+            label = f"nova.sandbox.managed={self.config.namespace}"
+            command[command.index(label)] = f"nova.sandbox.managed=scratch/{self.config.namespace}"
+            command[command.index("nova.sandbox.state=ready_unbound")] = (
+                f"nova.sandbox.scratch-deadline={int(time.time()) + 120}"
+            )
+            reserved = False
+            try:
+                async with reserve():
+                    reserved = True
+                    creator = await asyncio.create_subprocess_exec(
+                        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                    _, error = await _communicate(creator)
+                    if creator.returncode:
+                        raise RuntimeError(error.decode("utf-8", "replace").strip())
+                return await self._execute_scratch_command(
+                    ["docker", "start", "-ai", name], name, source, timeout_seconds)
+            finally:
+                if reserved:
+                    await self.remove_classroom_runtime(name)
+        return await self._execute_scratch_command(command, name, source, timeout_seconds)
+
+    async def _execute_scratch_command(self, command, name, source, timeout_seconds):
         process = await asyncio.create_subprocess_exec(
             *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )

@@ -1399,6 +1399,48 @@ class SandboxLeaseModel(TimestampedModel, Base):
     reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
+class SandboxTaskQueueModel(Base):
+    """Single row used for short admission and dispatch decisions."""
+    __tablename__ = "nlp_sandbox_task_queue"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+
+class SandboxTaskModel(Base):
+    """Durable classroom submission. A nullable unique slot bounds the waiting queue."""
+
+    __tablename__ = "nlp_sandbox_tasks"
+    __table_args__ = (
+        UniqueConstraint("owner_user_id", "workspace_id", "request_key", name="uq_sandbox_task_request"),
+        UniqueConstraint("active_owner_id", name="uq_sandbox_task_active_owner"),
+        UniqueConstraint("heavy_slot", name="uq_sandbox_task_heavy_slot"),
+        UniqueConstraint("queue_slot", name="uq_sandbox_task_queue_slot"),
+        Index("ix_sandbox_task_dispatch", "status", "created_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID, primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(UUID, ForeignKey("nlp_users.id"), nullable=False)
+    workspace_id: Mapped[str] = mapped_column(UUID, ForeignKey("nlp_workspaces.id"), nullable=False)
+    auth_session_id: Mapped[str] = mapped_column(UUID, nullable=False)
+    active_owner_id: Mapped[str | None] = mapped_column(UUID)
+    request_key: Mapped[str] = mapped_column(String(128, collation="ascii_bin"), nullable=False)
+    source: Mapped[str | None] = mapped_column(MEDIUMTEXT)
+    source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    resource_profile: Mapped[str] = mapped_column(String(16), nullable=False)
+    heavy_slot: Mapped[int | None] = mapped_column(Integer)
+    peak_memory_bytes: Mapped[int | None] = mapped_column(BIGINT(unsigned=True))
+    dispatched_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    input_files: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
+    authorization_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    claim_id: Mapped[str | None] = mapped_column(UUID)
+    claim_until: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    cleanup_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    output_truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    queue_slot: Mapped[int | None] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+    wait_until: Mapped[datetime] = mapped_column(DATETIME(fsp=6), nullable=False)
+
+
 class SandboxExecutionModel(Base):
     """Execution audit envelope; code and stdout are deliberately excluded."""
 

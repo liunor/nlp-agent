@@ -477,6 +477,19 @@ export const api = {
     }),
   listDistributionHistory: (limit = 50) =>
     request<{ items: FileDistributionHistoryItem[] }>(`/storage/distribution-history?limit=${limit}`),
+  classroomMode: () => request<{ enabled: boolean }>("/sandbox/classroom-mode"),
+  submitClassroomTask: (source: string, requestKey: string, inputs: Array<{ file_id: string; sha256: string }>) =>
+    request<{ task_id: string; status: string }>("/sandbox/tasks", {
+      method: "POST", body: JSON.stringify({ source, request_key: requestKey, inputs }),
+    }),
+  getClassroomTask: (id: string, cursor?: string) =>
+    request<{ status: string; output_truncated: boolean; artifacts?: Array<{id: string; name: string}>; events: Array<{ event_id: string; payload: { text?: string } }> }>(
+      `/sandbox/tasks/${encodeURIComponent(id)}${cursor ? `?after_event_id=${encodeURIComponent(cursor)}` : ""}`),
+  cancelClassroomTask: (id: string) => request<{ status: string }>(
+    `/sandbox/tasks/${encodeURIComponent(id)}/cancel`, { method: "POST", body: "{}" }),
+  saveClassroomArtifact: (taskId: string, artifactId: string) => request<StorageFile>(
+    `/sandbox/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(artifactId)}/save`,
+    { method: "POST", body: "{}" }),
   ensureSandboxLease: () => request<{
     phase: number;
       runtime_available: boolean;

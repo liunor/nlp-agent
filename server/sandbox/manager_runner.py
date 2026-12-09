@@ -122,7 +122,7 @@ async def _serve_manager_requests(server: RedisSandboxManagerRpcServer) -> None:
 async def run_forever() -> None:
     image = settings.NLP_AGENT_SANDBOX_DOCKER_IMAGE_DIGEST.strip()
     target = settings.NLP_AGENT_SANDBOX_WARM_POOL_READY_TARGET
-    if not image or target <= 0:
+    if not image or (target <= 0 and not settings.NLP_AGENT_SANDBOX_CLASSROOM_TASKS_ENABLED):
         raise RuntimeError(
             "Set NLP_AGENT_SANDBOX_DOCKER_IMAGE_DIGEST and a positive "
             "NLP_AGENT_SANDBOX_WARM_POOL_READY_TARGET before starting Sandbox Manager."
@@ -183,10 +183,26 @@ async def run_forever() -> None:
         asyncio.create_task(_serve_manager_requests(rpc_server), name="sandbox-manager-rpc")
         if rpc_server is not None else None
     )
+    classroom_workers = []
+    if settings.NLP_AGENT_SANDBOX_CLASSROOM_TASKS_ENABLED:
+        from .classroom_worker import ClassroomWorker
+        from .events import RedisSandboxEventStore, default_sandbox_event_store
+        if backend not in {"runsc", "docker", "gvisor"} or not isinstance(default_sandbox_event_store, RedisSandboxEventStore):
+            raise RuntimeError("Classroom tasks require runsc and shared Redis event storage")
+        worker = ClassroomWorker(create_session_factory(engine), manager, runtime, default_sandbox_event_store,
+                                 settings.NLP_AGENT_SANDBOX_NAMESPACE.strip())
+        classroom_workers = [asyncio.create_task(worker.serve()) for _ in range(
+            max(1, settings.NLP_AGENT_SANDBOX_EXECUTION_CONCURRENCY_MAX))]
     try:
         while True:
             now_monotonic = time.monotonic()
             if now_monotonic >= next_reconcile:
+                try:
+                    if classroom_workers:
+                        await manager.refill_classroom_pool()
+                except Exception:
+                    # A warm pool failure must not prevent the legacy reconciler.
+                    pass
                 try:
                     await manager.reconcile()
                 except Exception:
@@ -242,6 +258,9 @@ async def run_forever() -> None:
                         pass
             await asyncio.sleep(0.05)
     finally:
+        for worker_task in classroom_workers:
+            worker_task.cancel()
+        await asyncio.gather(*classroom_workers, return_exceptions=True)
         if rpc_task is not None:
             rpc_task.cancel()
             await asyncio.gather(rpc_task, return_exceptions=True)

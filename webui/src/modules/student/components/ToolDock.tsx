@@ -1,3 +1,5 @@
+import { useClassroomTask } from "./useClassroomTask";
+import { ClassroomInputs, ClassroomArtifact } from "./ClassroomFiles";
 import { SandboxCodeSave } from "./SandboxCodeSave";
 import { WorkspaceTab } from "./WorkspaceTab";
 import { BookOpenCheck, BookOpenText, Code2, Contrast, Copy, Cpu, Download, FileText, MemoryStick, MessageSquareText, Moon, Pencil, Play, Plus, RotateCcw, Sun, Terminal, Timer, Trash2, ZoomIn, ZoomOut } from "lucide-react";
@@ -90,11 +92,10 @@ function PythonSyntax({ source }: { source: string }) {
   return <>{fragments}</>;
 }
 
-function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSourceConsumed, executionDisabled = false }: { workspaceId?:string; onSourceConsumed?:()=>void; onExplainCode: (source: string) => void; sourceRequest?: SandboxSourceRequest | null; executionDisabled?: boolean }) {
-  // Keep the local in-memory preview immediately usable; a Docker response
-  // without its mandatory ticket replaces this optimistic display with
-  // “warming” before any privileged execution is attempted.
-  const [leaseStatus, setLeaseStatus] = useState<"creating" | "ready" | "error" | "released">("ready");
+function SandboxPhaseZeroPanel({ identity, onExplainCode, sourceRequest, workspaceId, onSourceConsumed, executionDisabled = false }: { identity:string; workspaceId?:string; onSourceConsumed?:()=>void; onExplainCode: (source: string) => void; sourceRequest?: SandboxSourceRequest | null; executionDisabled?: boolean }) {
+  const classroom = useClassroomTask(identity);
+  const [leaseStatus, setLeaseStatus] = useState<"idle" | "creating" | "ready" | "error" | "released">("idle");
+  const pendingRun = useRef<(() => void) | null>(null);
   const [leaseNotice, setLeaseNotice] = useState("");
   const [leaseAttempt, setLeaseAttempt] = useState(0);
   const [source, setSource] = useState(() => sourceRequest?.source ?? "# 在这里运行 Python 代码\n");
@@ -152,6 +153,7 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
 
   useEffect(() => {
     let active = true;
+    if (leaseAttempt === 0) return;
     let retryTimer: number | undefined;
     let stopped = false;
     const startedAt = Date.now();
@@ -160,6 +162,7 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
     const stopWaiting = (message: string) => {
       if (!active || stopped) return;
       stopped = true;
+      pendingRun.current = null;
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
       if (deadlineTimer !== undefined) window.clearTimeout(deadlineTimer);
       updateRuntimeTicket(null);
@@ -356,10 +359,25 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
           setResult("主对话生成期间暂不能运行沙箱。");
           return;
         }
-        if (releasing || releaseOpen || (!runtimeTicket && !runtimeAllowsNullTicket) || leaseStatus !== "ready") {
-          setResult("运行环境仍在准备中，请稍候。");
+        if (running || releasing || releaseOpen || pendingRun.current) return;
+        if (leaseStatus === "idle") {
+          void classroom.run(source, () => {
+            pendingRun.current = () => executeSource(source);
+            connectSandbox();
+          });
           return;
         }
+        if (leaseStatus === "ready" && (runtimeTicket || runtimeAllowsNullTicket)) executeSource(source);
+  };
+  useEffect(() => {
+    if (executionDisabled) pendingRun.current = null;
+    if (leaseStatus !== "ready" || !pendingRun.current) return;
+    const submit = pendingRun.current;
+    pendingRun.current = null;
+    submit();
+  }, [leaseStatus, executionDisabled]);
+
+  const executeSource = (source: string) => {
         setRunning(true); setTimeline((current) => [...current, { id: Date.now(), label: "开始执行", detail: "正在向隔离 Kernel 发送代码。" }]);
         void api.executeSandbox(source, runtimeTicketRef.current)
           .then(async (value) => { if (value.ticket) updateRuntimeTicket(value.ticket); if (value.execution_metrics) setRecentExecutionMetrics(value.execution_metrics); setResult(formatSandboxOutput(value.stdout, value.stderr)); if (value.artifacts) setArtifactUrls((await Promise.all(value.artifacts.map((artifact) => api.getSandboxArtifactUrl(artifact.id).then((access) => access.url).catch(() => null)))).filter((url): url is string => Boolean(url))); if (value.execution_id) { const replay = await api.replaySandboxEvents(value.execution_id); setTimeline(replay.events.map((event) => ({ id: event.event_id, label: event.type === "execution.output" ? "运行输出" : event.type === "execution.completed" ? "执行完成" : "开始执行", detail: cleanSandboxOutput(event.payload.text ?? "运行状态已恢复。") }))); } else setTimeline((current) => [...current, { id: Date.now(), label: "执行完成", detail: value.stderr ? "运行返回错误输出。" : "已收到 Kernel 输出。" }]); })
@@ -469,12 +487,14 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
       </div>
     </header>
     <SandboxCodeSave request={saveRequest} workspaceId={workspaceId} filename={filename} onSaved={setFilename}/>
+    {classroom.enabled && <ClassroomInputs workspaceId={workspaceId} inputs={classroom.inputs} onChange={classroom.setInputs} />}
+    {classroom.error && <div role="status">{classroom.error}</div>}
     {leaseNotice && <div className="sandbox-lease-notice" role="status"><span>{leaseNotice}</span>{(leaseStatus === "error" || leaseStatus === "released") && <button type="button" onClick={connectSandbox}>{leaseStatus === "released" ? "重新连接" : "重试连接"}</button>}</div>}
 
     <div className="sandbox-environment-bar" aria-label="运行环境版本">
-      <div className={`sandbox-runtime-status ${leaseStatus}`}><i />{leaseStatus === "creating" ? "等待可用环境…" : leaseStatus === "ready" ? "Kernel 已就绪" : leaseStatus === "released" ? "环境已结束" : "运行环境不可用"}</div>
+      <div className={`sandbox-runtime-status ${leaseStatus}`}><i />{classroom.enabled ? classroom.label || "按次运行" : leaseStatus === "idle" ? "首次运行时申请环境" : leaseStatus === "creating" ? "等待可用环境…" : leaseStatus === "ready" ? "Kernel 已就绪" : leaseStatus === "released" ? "环境已结束" : "运行环境不可用"}</div>
       <div className="sandbox-environment-core">
-        <span>当前会话使用隔离运行环境</span><span>Python {runtimeProfile.python_version}</span><span>IPython Kernel {runtimeProfile.kernel_version}</span><span>PyTorch {runtimeProfile.pytorch_version} {runtimeProfile.pytorch_device}</span><span>{runtimeProfile.isolation}</span>
+        <span>{classroom.enabled ? "每次运行使用全新环境，请运行完整脚本。已保存文件不受影响。" : "当前会话使用隔离运行环境"}</span><span>Python {runtimeProfile.python_version}</span>{!classroom.enabled && <span>IPython Kernel {runtimeProfile.kernel_version}</span>}<span>PyTorch {runtimeProfile.pytorch_version} {runtimeProfile.pytorch_device}</span><span>{runtimeProfile.isolation}</span>
       </div>
       <div className="sandbox-runtime-usage" aria-label="当前沙箱资源使用率" aria-live="polite">
         <span title="当前沙箱 CPU 使用率"><Cpu size={13} aria-hidden="true" /><b>CPU</b><strong>{formatPercent(visibleRuntimeUsage?.cpu_percent)}</strong></span>
@@ -500,12 +520,13 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, workspaceId, onSo
       <header>
         <div><Terminal size={15} /><strong>输出</strong><span>{running ? "运行中" : result ? "最近一次运行" : "等待运行"}</span></div>
         <div className="sandbox-phase-zero-actions">
-          <button type="button" disabled={executionDisabled || running || releasing || leaseStatus !== "ready"} onClick={runCode}><Play size={14} />{executionDisabled ? "主对话生成中" : running ? "运行中…" : "运行代码"}</button>
-          <button type="button" className="secondary" disabled={executionDisabled || running || releasing || leaseStatus !== "ready"} onClick={() => setReleaseOpen(true)}><RotateCcw size={14} />{releasing ? "释放中…" : "释放环境"}</button>
+          <button type="button" disabled={executionDisabled || classroom.busy || running || releasing || (leaseStatus !== "ready" && leaseStatus !== "idle")} onClick={runCode}><Play size={14} />{executionDisabled ? "主对话生成中" : running ? "运行中…" : "运行代码"}</button>
+          {classroom.enabled ? <button type="button" className="secondary" disabled={!classroom.busy} onClick={() => void classroom.cancel()}>取消任务</button> : <button type="button" className="secondary" disabled={executionDisabled || running || releasing || leaseStatus !== "ready"} onClick={() => setReleaseOpen(true)}><RotateCcw size={14} />{releasing ? "释放中…" : "释放环境"}</button>}
         </div>
       </header>
-      <pre>{result || "# 点击“运行代码”后，标准输出和错误输出将在这里显示。"}</pre>
+      <pre>{(classroom.enabled ? classroom.output : result) || "# 点击“运行代码”后，标准输出和错误输出将在这里显示。"}</pre>
       {artifactUrls.length > 0 && <section className="sandbox-artifacts" aria-label="沙箱产物预览">{artifactUrls.map((url) => <SandboxArtifactFrame key={url} url={url} />)}</section>}
+      {classroom.taskId && classroom.artifacts.map(artifact => <ClassroomArtifact key={artifact.id} taskId={classroom.taskId!} artifact={artifact} />)}
       {timeline.length > 0 && <p className="sandbox-last-event">{timeline.at(-1)?.label} · {timeline.at(-1)?.detail}</p>}
     </section>
     <ConfirmDialog open={releaseOpen} title="释放代码环境？"
@@ -807,7 +828,7 @@ export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, 
           const panelShare = currentPanelWidths[index] ?? 0;
           return <Fragment key={tool}>
             <div className="tool-dock-panel" data-active={tool === activeTool ? "true" : "false"}>
-              {tool === "files" ? <FilesPanel key={filesUserId + ":" + filesWorkspaceId} userId={filesUserId} workspaceId={filesWorkspaceId} previewRequest={filesPreview} openMessagesRequest={filesOpenMessagesRequest} openFilesRequest={filesOpenFilesRequest} /> : tool === "learning" ? learningPanel : tool === "book" ? knowledgeBookPanel : tool === "whiteboard" ? whiteboardPanel : <SandboxPhaseZeroPanel key={`${filesUserId}:${filesWorkspaceId}`} workspaceId={filesWorkspaceId} onSourceConsumed={onSandboxSourceConsumed} onExplainCode={onExplainCode} sourceRequest={sandboxSource} executionDisabled={sandboxExecutionDisabled} />}
+              {tool === "files" ? <FilesPanel key={filesUserId + ":" + filesWorkspaceId} userId={filesUserId} workspaceId={filesWorkspaceId} previewRequest={filesPreview} openMessagesRequest={filesOpenMessagesRequest} openFilesRequest={filesOpenFilesRequest} /> : tool === "learning" ? learningPanel : tool === "book" ? knowledgeBookPanel : tool === "whiteboard" ? whiteboardPanel : <SandboxPhaseZeroPanel identity={JSON.stringify([filesUserId, filesWorkspaceId])} key={`${filesUserId}:${filesWorkspaceId}`} workspaceId={filesWorkspaceId} onSourceConsumed={onSandboxSourceConsumed} onExplainCode={onExplainCode} sourceRequest={sandboxSource} executionDisabled={sandboxExecutionDisabled} />}
             </div>
             {index < openTools.length - 1 && <div className="tool-dock-panel-resizer" role="separator" aria-label={`调整${item.label}与${tools.find((candidate) => candidate.id === openTools[index + 1])?.label ?? "下个页面"}面板宽度`} aria-orientation="vertical" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(panelShare)} tabIndex={0} onLostPointerCapture={() => { panelResizeStart.current = null; setPanelResizing(false); }} onPointerDown={(event) => beginPanelResize(index, event)} onKeyDown={(event) => resizePanelWithKeyboard(index, event)}><i /></div>}
           </Fragment>;
