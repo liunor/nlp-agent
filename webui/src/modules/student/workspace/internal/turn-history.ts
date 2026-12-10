@@ -91,9 +91,9 @@ export function useTurnHistory({
   setLoadingMessages,
   updateSessionMeta,
 }: TurnHistoryOptions) {
-  return useCallback(async (sessionId: string) => {
+  return useCallback(async (sessionId: string, showLoading = true) => {
     const generation = ++loadGenerationRef.current;
-    setLoadingMessages(true);
+    if (showLoading) setLoadingMessages(true);
     try {
       const response = await api.listTurns(sessionId);
       if (generation !== loadGenerationRef.current || activeSessionRef.current !== sessionId) return;

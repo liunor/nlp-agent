@@ -176,7 +176,7 @@ export function useStudentWorkspace() {
       async () => {
         await refreshAuthSession?.();
         const sessionId = activeSessionRef.current;
-        if (sessionId) await loadTurns(sessionId);
+        if (sessionId) await loadTurns(sessionId, false);
       },
     );
     socketRef.current = socket;
@@ -224,7 +224,7 @@ export function useStudentWorkspace() {
       } else if (activeSessionId) void loadTurns(activeSessionId).catch((reason: unknown) => {
         if (!active || activeSessionRef.current !== activeSessionId) return;
         if (reason instanceof TypeError || (reason instanceof ApiError && (reason.status === 408 || reason.status >= 500))) {
-          setRequestError({ code: "history_unavailable", message: "暂时无法读取学习记录。", recoverySessionId: activeSessionId });
+          setRequestError({ code: "history_unavailable", message: "暂时无法读取学习记录。" });
         } else {
           setError(String(reason));
         }

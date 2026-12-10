@@ -3,7 +3,7 @@ import type { ChatMessage, LearningPreferences, ServerEvent } from "@/shared/typ
 import { createRealtimeEventHandler } from "./realtime-reducer";
 
 describe("realtime acknowledgement reconciliation", () => {
-  it("requests one network check for a live generic failure and keeps the partial answer", () => {
+  it("keeps the partial answer and marks a generic failure on the reply", () => {
     let messages: ChatMessage[] = [{
       id: "turn-1:assistant", turnId: "turn-1", role: "assistant",
       content: "已有回答", status: "running", createdAt: "2026-12-08T00:00:00Z",
@@ -27,9 +27,7 @@ describe("realtime acknowledgement reconciliation", () => {
     handler(failure);
     handler(failure);
 
-    expect(setRequestError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      code: "turn_failed", recoverySessionId: "session-1",
-    }));
+    expect(setRequestError).not.toHaveBeenCalled();
     expect(messages[0]).toMatchObject({ content: "已有回答", status: "failed" });
   });
 
@@ -53,7 +51,6 @@ describe("realtime acknowledgement reconciliation", () => {
     expect(messages[1].content).toBe("另一个问题");
     expect(messages[1].status).toBeUndefined();
     expect(setRequestError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("单次额度限制") }));
-    expect(setRequestError.mock.calls[0][0]).not.toHaveProperty("recoverySessionId");
   });
 
   it("keeps live deltas when status changes instead of overwriting them with stale HTTP history", () => {

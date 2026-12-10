@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 const stream = vi.hoisted(() => {
   type MockSandboxLease = {
@@ -17,7 +17,9 @@ const stream = vi.hoisted(() => {
       pytorch_device: string;
     };
   };
+  type MockSocketStatus = "connected" | "reconnecting";
   let onEvent: ((event: Record<string, unknown>) => void) | undefined;
+  let onSocketStatus: ((status: MockSocketStatus) => void) | undefined;
   let lastRequestId = "";
   let lastModelProfile = "";
   let lastMessage = "";
@@ -63,8 +65,12 @@ const stream = vi.hoisted(() => {
     getLearningBookNavigation,
     getLearningBookPage,
     emit(event: Record<string, unknown>) { onEvent?.(event); },
+    connectionStatus(status: MockSocketStatus) { onSocketStatus?.(status); },
     StudentSocket: class {
-      constructor(event: (value: Record<string, unknown>) => void, private readonly onStatus: (status: "connected") => void) { onEvent = event; }
+      constructor(event: (value: Record<string, unknown>) => void, private readonly onStatus: (status: MockSocketStatus) => void) {
+        onEvent = event;
+        onSocketStatus = onStatus;
+      }
       connect() { this.onStatus("connected"); }
       close() {}
       setSession() {}
@@ -131,31 +137,42 @@ import { App } from "./App";
 const event = (type: string, payload: Record<string, unknown> = {}, timestamp = "2026-07-19T00:00:00Z") => ({ v: "1", type, timestamp, session_id: "session_1", turn_id: "turn_1", payload });
 
 describe("student stream rendering", () => {
-  it("opens the network spinner for a current failed explanation and preserves the answer", async () => {
-    const health = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
-    try {
-      render(<App />);
-      fireEvent.change(await screen.findByRole("textbox", { name: "学习问题" }), { target: { value: "测试讲解" } });
-      fireEvent.click(screen.getByRole("button", { name: "发送" }));
-      await waitFor(() => expect(stream.lastMessage()).toBe("测试讲解"));
-      const requestId = stream.lastRequestId();
+  it("shows connection recovery inside an unfinished reply and keeps its text on failure", async () => {
+    render(<App />);
+    const input = await screen.findByRole("textbox", { name: "学习问题" });
+    const recoveryText = "网络正在加载…";
+    act(() => stream.connectionStatus("reconnecting"));
+    expect(screen.queryByText(recoveryText)).not.toBeInTheDocument();
+    act(() => stream.connectionStatus("connected"));
 
-      act(() => {
-        stream.emit({ ...event("command.ack", { command: "chat.send" }), request_id: requestId });
-        stream.emit(event("chat.delta", { delta: "已生成的回答" }));
-        stream.emit(event("chat.error", { error_kind: "turn_failed" }));
-      });
+    fireEvent.change(input, { target: { value: "测试讲解" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(stream.lastMessage()).toBe("测试讲解"));
+    const requestId = stream.lastRequestId();
 
-      const dialog = await screen.findByRole("dialog", { name: "网络正在加载…" });
-      expect(health).toHaveBeenCalledWith("/health/ready", expect.objectContaining({ cache: "no-store" }));
-      fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
-      expect(screen.queryByRole("dialog", { name: "网络正在加载…" })).not.toBeInTheDocument();
-      expect(screen.getByText("已生成的回答")).toBeVisible();
-      expect(stream.lastRequestId()).toBe(requestId);
-    } finally {
-      health.mockRestore();
-    }
-  });
+    act(() => {
+      stream.emit({ ...event("command.ack", { command: "chat.send" }), request_id: requestId });
+      stream.emit(event("chat.delta", { delta: "已生成的回答" }));
+    });
+    const answer = await screen.findByText("已生成的回答");
+    expect(screen.queryByText(recoveryText)).not.toBeInTheDocument();
+
+    act(() => stream.connectionStatus("reconnecting"));
+    expect(screen.getByText(recoveryText).closest("article")).toBe(answer.closest("article"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(answer).toBeVisible();
+
+    act(() => stream.connectionStatus("connected"));
+    expect(screen.queryByText(recoveryText)).not.toBeInTheDocument();
+    act(() => {
+      stream.connectionStatus("reconnecting");
+      stream.emit(event("chat.error", { error_kind: "turn_failed" }));
+    });
+    expect(screen.queryByText(recoveryText)).not.toBeInTheDocument();
+    expect(screen.getByText("讲解已中断，已保留生成的内容。")).toBeVisible();
+    expect(screen.getByText("已生成的回答")).toBeVisible();
+    expect(stream.lastRequestId()).toBe(requestId);
+  }, 10_000);
 
   it("keeps the tools dock and theme controls with the restored school logo", async () => {
     render(<App />);

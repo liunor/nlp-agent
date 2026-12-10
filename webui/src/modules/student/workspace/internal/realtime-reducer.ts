@@ -238,12 +238,13 @@ export function createRealtimeEventHandler({
       }
       const code = typeof event.payload.code === "string" && event.payload.code.trim() ? event.payload.code : "request_failed";
       const message = typeof event.payload.message === "string" && event.payload.message.trim() ? event.payload.message : "";
-      const recover = code === "internal_error" || code === "gateway_unavailable" || (code === "request_failed" && !message);
-      if (recover && event.session_id && event.session_id !== activeSessionRef.current) return;
+      const serviceUnavailable = code === "internal_error" || code === "gateway_unavailable";
+      if ((serviceUnavailable || (code === "request_failed" && !message)) && event.session_id && event.session_id !== activeSessionRef.current) return;
       setRequestError({
         code,
-        message: userRequestErrorMessage(code) ?? (message || "请求未能提交，请稍后重试。"),
-        ...(recover ? { recoverySessionId: activeSessionRef.current } : {}),
+        message: userRequestErrorMessage(code) ?? (
+          serviceUnavailable ? "服务暂时不可用，请稍后重试。" : message || "请求未能提交，请稍后重试。"
+        ),
       });
       return;
     }
@@ -301,11 +302,7 @@ export function createRealtimeEventHandler({
     if (event.type === "chat.error" && wasInFlight && !cancellationRequested) {
       const code = String(event.payload.code ?? event.payload.error_kind ?? "chat_failed");
       const knownMessage = userRequestErrorMessage(code);
-      setRequestError({
-        code,
-        message: knownMessage ?? "讲解已中断，请稍后重试。",
-        ...(!knownMessage && !code.startsWith("quota_") ? { recoverySessionId: event.session_id } : {}),
-      });
+      if (knownMessage) setRequestError({ code, message: knownMessage });
     }
     if ((event.type === "chat.completed" || event.type === "chat.message.completed") && cancellationRequested) return;
     if (event.type === "chat.completed" && typeof event.payload.content === "string") {

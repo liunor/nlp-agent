@@ -43,6 +43,7 @@ export function ActivityPanel({
   reasoning,
   showReasoning,
   running,
+  reconnecting = false,
   hasContent = false,
   startedAt: turnStartedAt,
   completedAt: turnCompletedAt,
@@ -52,6 +53,7 @@ export function ActivityPanel({
   reasoning?: string;
   showReasoning: boolean;
   running: boolean;
+  reconnecting?: boolean;
   hasContent?: boolean;
   startedAt?: string;
   completedAt?: string;
@@ -94,7 +96,9 @@ export function ActivityPanel({
     if (hasContent && userExpanded === null) return;
   }, [hasContent, userExpanded]);
 
-  if (!validActivities.length && !reasoning && !summary) return null;
+  const recovering = running && reconnecting;
+  const hasActivity = Boolean(validActivities.length || reasoning || summary);
+  if (!hasActivity && !recovering) return null;
 
   const autoExpanded = (running || activityRunning) && !hasContent;
   const expanded = userExpanded ?? autoExpanded;
@@ -103,24 +107,27 @@ export function ActivityPanel({
   const latestCommentary = [...validActivities].reverse().find((item) => item.kind === "commentary");
   const liveHeadline = summary?.trim() || latestRunning?.label || latestCommentary?.label || "运行中";
   const stepCount = validActivities.filter((item) => item.kind !== "commentary").length;
-  const triggerText = running
+  const triggerText = recovering ? "网络正在加载…" : running
     ? `${liveHeadline} · ${durationLabel(seconds)}`
     : stepCount > 1
       ? `已处理 ${durationLabel(seconds)} · ${stepCount} 个步骤`
       : `已处理 ${durationLabel(seconds)}`;
+  const activityStatus = <>
+    {running ? <LoaderCircle className="spin" size={15} aria-hidden="true" /> : <CheckCircle2 size={15} aria-hidden="true" />}
+    <span className="activity-trigger-label" aria-live={recovering ? "polite" : undefined}>{triggerText}</span>
+  </>;
 
   return (
     <section className="activity-panel" aria-label="处理过程">
-      <button
+      {hasActivity ? <button
         type="button"
         className="activity-trigger"
         aria-expanded={expanded}
         onClick={() => setUserExpanded((prev) => !(prev ?? autoExpanded))}
       >
-        {running ? <LoaderCircle className="spin" size={15} /> : <CheckCircle2 size={15} />}
-        <span className="activity-trigger-label">{triggerText}</span>
+        {activityStatus}
         <ChevronDown size={14} className={expanded ? "rotate" : ""} />
-      </button>
+      </button> : <div className="activity-trigger">{activityStatus}</div>}
       {expanded && (validActivities.length > 0 || (showReasoning && reasoning)) && (
         <div className="activity-list" role="list">
           {validActivities.map((item, index) => {

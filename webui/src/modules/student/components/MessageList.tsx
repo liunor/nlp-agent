@@ -40,9 +40,9 @@ export async function copyTextToClipboard(text: string): Promise<void> {
     activeElement?.focus();
   }
 }
-const AssistantMessage = memo(function AssistantMessage({ message, showReasoning, streamRenderIntervalMs, onFollowUp }: {
+const AssistantMessage = memo(function AssistantMessage({ message, reconnecting, showReasoning, streamRenderIntervalMs, onFollowUp }: {
   message: ChatMessage;
-
+  reconnecting: boolean;
   showReasoning: boolean;
   streamRenderIntervalMs: number;
   onFollowUp: (text: string) => void;
@@ -70,6 +70,7 @@ const AssistantMessage = memo(function AssistantMessage({ message, showReasoning
           reasoning={message.reasoning}
           showReasoning={showReasoning}
           running={streaming}
+          reconnecting={reconnecting}
           hasContent={Boolean(message.content.trim())}
           startedAt={message.startedAt}
           completedAt={message.completedAt}
@@ -167,9 +168,10 @@ const UserMessage = memo(function UserMessage({
   );
 });
 
-export function MessageList({ messages, loading, showReasoning, streamRenderIntervalMs = 30, onFollowUp, onDismissRejected }: {
+export function MessageList({ messages, loading, reconnecting = false, showReasoning, streamRenderIntervalMs = 30, onFollowUp, onDismissRejected }: {
   messages: ChatMessage[];
   loading: boolean;
+  reconnecting?: boolean;
   showReasoning: boolean;
   streamRenderIntervalMs?: number;
   onFollowUp: (text: string) => void;
@@ -201,6 +203,7 @@ export function MessageList({ messages, loading, showReasoning, streamRenderInte
         <AssistantMessage
           key={message.id}
           message={message}
+          reconnecting={reconnecting}
           showReasoning={showReasoning}
           streamRenderIntervalMs={streamRenderIntervalMs}
           onFollowUp={onFollowUp}
