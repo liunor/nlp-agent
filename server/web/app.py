@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Callable, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +21,7 @@ from fastapi.security import APIKeyCookie
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -167,6 +167,8 @@ from server.infrastructure.mysql.models import (
     WorkspaceModel,
 )
 from server.sandbox.service import sandbox_lifecycle_service
+from server.sandbox.classroom_worker import ClassroomWorker
+from server.sandbox.runner_client import HttpResidentRunner, validate_runner_connection
 from server.sandbox.artifact_retention import purge_expired_artifacts
 from server.sandbox.metrics import record_sandbox_capacity_sample
 from server.release_notes.service import (
@@ -423,8 +425,21 @@ def create_app(
     auth: SameOriginSessionAuth | None = None,
     allowed_hosts: list[str] | None = None,
     enable_api_docs: bool = False,
+    classroom_worker_factory: Callable[[async_sessionmaker[AsyncSession]], ClassroomWorker] | None = None,
 ) -> FastAPI:
     web_config = settings.web_runtime
+    runner_origin = settings.NLP_AGENT_CLASSROOM_RUNNER_URL.strip()
+    runner_id = settings.NLP_AGENT_CLASSROOM_RUNNER_ID.strip()
+    runner_epoch = settings.NLP_AGENT_CLASSROOM_RUNNER_EPOCH.strip()
+    runner_workspace = settings.NLP_AGENT_CLASSROOM_RUNNER_WORKSPACE_ID.strip()
+    runner_token_file = settings.NLP_AGENT_CLASSROOM_RUNNER_TOKEN_FILE.strip()
+    runner_token = ""
+    if classroom_worker_factory is None and any((runner_origin, runner_id, runner_epoch, runner_workspace, runner_token_file)):
+        if not runner_token_file or not runner_workspace:
+            raise ValueError("Classroom Runner token file and pilot workspace are required.")
+        with Path(runner_token_file).open(encoding="ascii") as token_file:
+            runner_token = token_file.read(2051).rstrip("\r\n")
+        validate_runner_connection(runner_origin, runner_token, runner_id, runner_epoch)
     auth_injected = auth is not None
     # The production web plane never reads the legacy fixed-account fields;
     # browser authentication is always backed by ``nlp_sessions`` below.
@@ -445,6 +460,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         gateway = gateway_factory()
+        if runner_token and gateway.authorization_session_factory is None:
+            raise RuntimeError("Classroom Runner requires a database session factory.")
         redis_client = getattr(getattr(gateway, "dispatcher", None), "client", None)
         if redis_client is None:
             redis_client = getattr(getattr(getattr(gateway, "dispatcher", None), "_transport", None), "client", None)
@@ -694,9 +711,31 @@ def create_app(
             asyncio.create_task(reconcile_file_transfers(), name="file-transfer-reconciler")
             if gateway.authorization_session_factory is not None else None
         )
+        classroom_worker = (
+            classroom_worker_factory(gateway.authorization_session_factory)
+            if classroom_worker_factory is not None and gateway.authorization_session_factory is not None
+            else None
+        )
+        classroom_runner = None
+        if runner_token and gateway.authorization_session_factory is not None:
+            classroom_runner = HttpResidentRunner(runner_origin, runner_token, runner_id=runner_id, runner_epoch=runner_epoch)
+            classroom_worker = ClassroomWorker(
+                gateway.authorization_session_factory, classroom_runner,
+                runner_id=runner_id, runner_epoch=runner_epoch, workspace_id=runner_workspace,
+            )
+        app.state.classroom_task_worker = classroom_worker
+        classroom_reconciler = (
+            asyncio.create_task(classroom_worker.run(), name="classroom-task-reconciler")
+            if classroom_worker is not None else None
+        )
         try:
             yield
         finally:
+            if classroom_reconciler is not None:
+                classroom_reconciler.cancel()
+                await asyncio.gather(classroom_reconciler, return_exceptions=True)
+            if classroom_runner is not None:
+                await classroom_runner.close()
             if summary_sweeper is not None:
                 summary_sweeper.cancel()
                 await asyncio.gather(summary_sweeper, return_exceptions=True)

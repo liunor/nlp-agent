@@ -42,6 +42,80 @@ is the configured implementation unless the product explicitly sets both
 opt-in implementation validates project-relative paths, rejects symlinks, and
 writes files atomically.
 
+## Classroom task admission
+
+The classroom task endpoints use the authenticated user and active workspace
+from the sandbox request scope. Submission requires a ready classroom worker
+and uses a client-generated request key to recover a previously accepted task.
+
+| Request | Result |
+| --- | --- |
+| `GET /api/v1/sandbox/classroom-mode` | Whether classroom task mode is configured and can accept new work |
+| `POST /api/v1/sandbox/tasks` with `source` and `request_key` | `202` with the task ID, status, creation time, and queue deadline |
+| `GET /api/v1/sandbox/tasks/{task_id}` | Current status for a task owned by the request scope |
+| `POST /api/v1/sandbox/tasks/{task_id}/cancel` | Cancel a waiting task or request cancellation of an active execution |
+
+Task responses include bounded stdout and stderr snapshots, a truncation flag,
+and IDs for published artifacts. The browser uses the existing signed artifact
+access endpoint to open previews.
+
+Reusing a key with different source or submitting another task while one is
+active returns `409`. A full queue returns `429`. When the worker is unavailable,
+new submissions return `503` and previously accepted tasks can still be queried
+or cancelled. Queries and cancellations outside the caller's user and workspace
+return `404`.
+
+An embedded deployment can pass `classroom_worker_factory` to `create_app()`
+to bind a Worker to an authenticated `ResidentRunner` implementation. The
+application starts and stops the poller with its lifespan. The Worker reuses
+the sandbox authorization, execution audit, and artifact services. Apply the
+classroom task migration and configure the existing artifact store before
+enabling a deployment that publishes artifacts.
+
+For the HTTPS Runner connection, set the following variables on the Web
+service. Mount the token file only in that service.
+
+| Variable | Value |
+| --- | --- |
+| `NLP_AGENT_CLASSROOM_RUNNER_URL` | Runner HTTPS origin reachable from Web |
+| `NLP_AGENT_CLASSROOM_RUNNER_TOKEN_FILE` | Path to the mounted bearer token file |
+| `NLP_AGENT_CLASSROOM_RUNNER_ID` | Stable Runner identity |
+| `NLP_AGENT_CLASSROOM_RUNNER_EPOCH` | Expected generation of that Runner |
+| `NLP_AGENT_CLASSROOM_RUNNER_WORKSPACE_ID` | ID of the pilot workspace |
+
+Leave these variables unset to keep the existing Kernel flow. Web validates
+the endpoint and credentials at startup. A configured pilot stays in classroom
+mode while the Runner is unhealthy, and only admits submissions when the worker
+reports readiness.
+
+### Runner HTTPS protocol
+
+Web sends JSON with bearer authentication to `POST /v1/runner/{operation}`.
+Every request includes `runner_id` and `runner_epoch`. Attempt operations
+also include `task_id`, `attempt_id` and `claim_epoch`. The Runner must
+validate the service token and generation before processing each operation.
+
+| Operation | Extra request fields | Successful response |
+| --- | --- | --- |
+| `health` | None | `200` with `runner_id`, `runner_epoch` and `ready` |
+| `reserve` | `profile_version`, `expires_at` | `200` with `token` and `expires_at` |
+| `start` | `reservation_token`, `source`, `inputs` | `204` |
+| `status` | None | `200` with `state` and `cleanup_confirmed`, or `404` if unknown |
+| `renew` | `reservation_token`, `expires_at` | `200` with `token` and `expires_at` |
+| `cancel` | None | `204` |
+| `events` | `after`, `limit` | `200` with an `events` array containing `sequence`, `kind` and optional `content_b64` |
+| `result` | None | `200` with `last_event_sequence`, `exit_code`, `reason`, `artifacts` and optional `peak_memory_bytes`, or `404` while unavailable |
+| `acknowledge-result` | None | `204` |
+
+Timestamps include a UTC offset. File entries carry `path`, `sha256` and
+`content_b64`. Return identity-encoded JSON. The Python contract defines valid
+states, event kinds and exit reasons. Reserve, start, cancel and result
+acknowledgement must tolerate repeated requests for the same attempt.
+
+The isolated Linux service must implement this protocol. A Worker reconnecting
+to the same Runner generation reconciles existing attempts. Attempts belonging
+to an unavailable generation retain their assignment pending confirmed cleanup.
+
 ## Runtime snapshots
 
 Snapshots remain disabled by default. `RuntimeSnapshotPolicy` requires an

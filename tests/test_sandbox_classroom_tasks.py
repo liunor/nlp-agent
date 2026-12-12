@@ -1,0 +1,197 @@
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from core.identity import AuthenticatedPrincipal
+from configs.settings import settings
+from server.auth.dependencies import get_current_principal, get_database_session_claims, get_write_access
+from server.infrastructure.mysql.models import SandboxClassroomQueueModel, SandboxClassroomTaskModel
+from server.sandbox.classroom_worker import ClassroomWorker
+from server.sandbox.classroom_worker_services import publish_classroom_result
+from server.sandbox.controller import router
+from server.sandbox.runner_client import HttpResidentRunner
+from server.sandbox.runner_contracts import RunnerEvent, RunnerFile, RunnerResult
+from tests.load.fake_classroom_runner import FakeClassroomRunner
+from server.sandbox.service import sandbox_lifecycle_service
+from server.web.database_auth import DatabaseSessionClaims
+
+
+@pytest.mark.asyncio
+async def test_classroom_task_http_lifecycle():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def register_ascii_collation(connection, _record):
+        connection.run_async(
+            lambda driver: driver._execute(
+                driver._conn.create_collation, "ascii_bin", lambda left, right: (left > right) - (left < right)
+            )
+        )
+
+    factory = async_sessionmaker(engine)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.gateway = SimpleNamespace(authorization_session_factory=factory)
+    claims = DatabaseSessionClaims(
+        "student", "classroom", "session", "token", "csrf", datetime.now(UTC) + timedelta(hours=1), 1
+    )
+
+    def principal():
+        return AuthenticatedPrincipal(user_id=claims.user_id, workspace_ids=frozenset({claims.workspace_id}))
+
+    app.dependency_overrides[get_current_principal] = principal
+    app.dependency_overrides[get_database_session_claims] = lambda: claims
+    app.dependency_overrides[get_write_access] = lambda: claims
+    token = "a" * 32
+    simulator = FakeClassroomRunner(token, runner_id="runner", runner_epoch="boot-1")
+    runner = HttpResidentRunner(
+        "https://runner.example", token, runner_id="runner", runner_epoch="boot-1",
+        transport=httpx.MockTransport(simulator.handle),
+    )
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(SandboxClassroomQueueModel.__table__.create)
+            await connection.run_sync(SandboxClassroomTaskModel.__table__.create)
+        async with factory.begin() as db:
+            db.add(SandboxClassroomQueueModel(id=1))
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            endpoint = "/api/v1/sandbox/tasks"
+            mode_endpoint = "/api/v1/sandbox/classroom-mode"
+            submission = {"request_key": "request-1", "source": "print(42)"}
+            assert (await client.get(mode_endpoint)).json() == {"enabled": False, "accepting_tasks": False}
+            assert (await client.post(endpoint, json=submission)).status_code == 503
+
+            app.state.classroom_task_worker = SimpleNamespace(accepting_tasks=True)
+            assert (await client.get(mode_endpoint)).json() == {"enabled": True, "accepting_tasks": True}
+            app.state.classroom_task_worker.workspace_id = "different-classroom"
+            assert (await client.get(mode_endpoint)).json() == {"enabled": False, "accepting_tasks": False}
+            assert (await client.post(endpoint, json=submission)).status_code == 503
+            app.state.classroom_task_worker.workspace_id = claims.workspace_id
+            created = await client.post(endpoint, json=submission)
+            assert created.status_code == 202
+            task = created.json()
+            assert task["status"] == "queued"
+            assert "source" not in task
+            task_url = f"{endpoint}/{task['task_id']}"
+            assert (await client.post(endpoint, json={**submission, "request_key": "request-2"})).status_code == 409
+            assert (await client.post(endpoint, json={**submission, "source": "print(0)"})).status_code == 409
+
+            app.state.classroom_task_worker.accepting_tasks = False
+            assert (await client.get(mode_endpoint)).json() == {"enabled": True, "accepting_tasks": False}
+            assert (await client.post(endpoint, json=submission)).json() == task
+            assert (await client.get(task_url)).json() == task
+
+            owner_claims = claims
+            claims = DatabaseSessionClaims(
+                "other-student", claims.workspace_id, "session-2", "token", "csrf", claims.expires_at, 1
+            )
+            assert (await client.get(task_url)).status_code == 404
+            assert (await client.post(f"{task_url}/cancel")).status_code == 404
+            claims = owner_claims
+            cancelled = await client.post(f"{task_url}/cancel")
+            assert cancelled.status_code == 200
+            assert cancelled.json()["status"] == "cancelled"
+            assert (await client.post(f"{task_url}/cancel")).json() == cancelled.json()
+
+            app.state.classroom_task_worker.accepting_tasks = True
+            output = "课堂".encode()
+            simulator.scenarios[submission["source"]] = (
+                (RunnerEvent(1, "started"), RunnerEvent(2, "stdout", output[:2]), RunnerEvent(3, "stdout", output[2:])),
+                RunnerResult(3, 0, "exited", (), peak_memory_bytes=2048),
+            )
+            simulator.drop_start_response = True
+            simulator.drop_ack_response = True
+            publications = []
+
+            async def authorize(_db, _task):
+                return True
+
+            async def publish(_db, task, result):
+                publications.append((task.status, result.exit_code))
+                task.artifact_ids = ["example-artifact"]
+
+            worker = ClassroomWorker(
+                factory, runner, runner_id="runner", runner_epoch="boot-1", authorize=authorize, publish=publish
+            )
+            app.state.classroom_task_worker = worker
+            await worker.poll()
+            second = await client.post(endpoint, json={**submission, "request_key": "request-2"})
+            assert second.status_code == 202
+            second_url = f"{endpoint}/{second.json()['task_id']}"
+            with pytest.raises(ExceptionGroup, match="Classroom task reconciliation failed"):
+                await worker.poll()
+            assert not worker.accepting_tasks
+
+            # A fresh controller recovers the same Runner attempt after the lost response.
+            worker = ClassroomWorker(
+                factory, runner, runner_id="runner", runner_epoch="boot-1", authorize=authorize, publish=publish
+            )
+            app.state.classroom_task_worker = worker
+            await worker.poll()
+            assert (await client.get(second_url)).json()["status"] == "running"
+            simulator.finished = True
+            with pytest.raises(ExceptionGroup, match="Classroom task reconciliation failed"):
+                await worker.poll()
+            finished = (await client.get(second_url)).json()
+            assert finished["status"] == "completed"
+            assert finished["stdout"] == "课堂"
+            assert finished["artifact_ids"] == ["example-artifact"]
+            assert finished["started_at"]
+            assert finished["cleanup_confirmed"]
+            assert finished["peak_memory_bytes"] == 2048
+            assert simulator.starts == ["print(42)"]
+            assert publications == [("completed", 0)]
+            await worker.poll()
+            assert publications == [("completed", 0)]
+            assert len(simulator.acknowledged) == 1
+
+            simulator.finished = False
+            third = await client.post(endpoint, json={**submission, "request_key": "request-3"})
+            assert third.status_code == 202
+            third_url = f"{endpoint}/{third.json()['task_id']}"
+            await worker.poll()
+            await worker.poll()
+            assert (await client.get(third_url)).json()["status"] == "running"
+            assert (await client.post(f"{third_url}/cancel")).json()["status"] == "cancelling"
+            await worker.poll()
+            third_result = (await client.get(third_url)).json()
+            assert third_result["status"] == "cancelled"
+            assert third_result["cleanup_confirmed"]
+            assert len(simulator.acknowledged) == 2
+        async with factory() as db:
+            stored = await db.get(SandboxClassroomTaskModel, task["task_id"])
+            assert stored.source is None
+            assert stored.active_owner_id is None
+    finally:
+        await runner.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_classroom_publication_uses_sandbox_audit_and_artifact_store(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "NLP_AGENT_SANDBOX_ARTIFACT_STORE_ROOT", str(tmp_path))
+    ensure_environment = AsyncMock(return_value=SimpleNamespace(id="environment"))
+    monkeypatch.setattr(sandbox_lifecycle_service, "ensure_environment", ensure_environment)
+    records = []
+    db = SimpleNamespace(add=records.append, flush=AsyncMock())
+    task = SandboxClassroomTaskModel(
+        id="task", owner_user_id="student", workspace_id="classroom", auth_session_id="session",
+        authorization_version=1, wait_until=datetime.now(UTC).replace(tzinfo=None),
+        status="completed", source_hash="source-hash", output={"started_at": "2026-12-11T01:00:00"},
+    )
+    file = b"student,grade\n1,100\n"
+    result = RunnerResult(1, 0, "exited", (RunnerFile("report.csv", sha256(file).hexdigest(), file),))
+    await publish_classroom_result(db, task, result)
+    assert [record.__tablename__ for record in records] == ["nlp_sandbox_executions", "nlp_sandbox_artifacts"]
+    assert records[0].lease_id is None
+    assert records[1].execution_id == task.id
+    assert task.artifact_ids == [records[1].id]
+    assert (tmp_path / records[1].locator).read_bytes() == file

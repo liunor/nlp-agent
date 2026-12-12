@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from time import perf_counter
 from pathlib import Path
 from typing import Annotated
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
@@ -21,7 +21,12 @@ from server.auth.dependencies import (
     get_db_session,
 )
 from server.web.database_auth import DatabaseSessionClaims
-from server.infrastructure.mysql.models import SandboxEnvironmentModel, SandboxExecutionModel, SandboxLeaseModel
+from server.infrastructure.mysql.models import (
+    SandboxClassroomTaskModel,
+    SandboxEnvironmentModel,
+    SandboxExecutionModel,
+    SandboxLeaseModel,
+)
 from configs.settings import settings
 from server.sandbox.gateway import SandboxGateway
 from server.sandbox.confirmation import SandboxConfirmationSigner
@@ -41,6 +46,15 @@ from .contracts import SandboxScope
 from .service import sandbox_lifecycle_service
 from .inmemory_runtime import InMemoryRuntime
 from .artifact_persistence import persist_runtime_artifacts
+from .classroom_tasks import (
+    ClassroomQueueFull,
+    ClassroomTaskConflict,
+    ClassroomUnavailable,
+    cancel_classroom_task,
+    classroom_task_status,
+    get_classroom_task,
+    submit_classroom_task,
+)
 
 
 router = APIRouter(prefix="/api/v1/sandbox", tags=["sandbox"])
@@ -53,6 +67,46 @@ sandbox_events = default_sandbox_event_store
 class ExecuteBody(BaseModel):
     source: str = Field(min_length=1, max_length=20_000)
     ticket: str | None = Field(default=None, max_length=2_048)
+
+
+class ClassroomTaskBody(BaseModel):
+    source: str = Field(min_length=1, max_length=20_000)
+    request_key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class ClassroomTaskResponse(BaseModel):
+    task_id: str
+    status: str
+    created_at: datetime
+    wait_until: datetime
+    stdout: str = ""
+    stderr: str = ""
+    output_truncated: bool = False
+    artifact_ids: list[str] = Field(default_factory=list)
+    started_at: datetime | None = None
+    peak_memory_bytes: int | None = None
+    cleanup_confirmed: bool = False
+
+
+def _classroom_task_response(task: SandboxClassroomTaskModel | None) -> ClassroomTaskResponse:
+    if task is None:
+        raise HTTPException(status_code=404, detail="Classroom task not found.")
+    output = task.output or {}
+    started_at = output.get("started_at")
+    task_status = classroom_task_status(task)
+    return ClassroomTaskResponse(
+        task_id=task.id,
+        status=task_status,
+        created_at=task.created_at.replace(tzinfo=UTC),
+        wait_until=task.wait_until.replace(tzinfo=UTC),
+        stdout=output.get("stdout", ""),
+        stderr=output.get("stderr", ""),
+        output_truncated=output.get("truncated", False),
+        artifact_ids=task.artifact_ids or [],
+        started_at=datetime.fromisoformat(started_at).replace(tzinfo=UTC) if started_at else None,
+        peak_memory_bytes=output.get("peak_memory_bytes"),
+        cleanup_confirmed=task.attempt_id is not None and task_status in {"completed", "failed", "cancelled", "timed_out"},
+    )
 
 
 class RuntimeTicketBody(BaseModel):
@@ -303,6 +357,72 @@ async def sandbox_usage(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(error)) from error
     except (LookupError, RuntimeError) as error:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(error)) from error
+
+
+@router.get("/classroom-mode")
+async def read_classroom_mode(request: Request, principal: Principal, claims: DatabaseClaims) -> dict[str, bool]:
+    scope = SandboxScope.from_authenticated_request(principal, claims)
+    worker = _classroom_worker_for_scope(request, scope)
+    return {"enabled": worker is not None, "accepting_tasks": worker is not None and worker.accepting_tasks}
+
+
+def _classroom_worker_for_scope(request: Request, scope: SandboxScope):
+    worker = getattr(request.app.state, "classroom_task_worker", None)
+    workspace_id = getattr(worker, "workspace_id", None)
+    if workspace_id is None or workspace_id == scope.workspace_id:
+        return worker
+    return None
+
+
+@router.post("/tasks", status_code=status.HTTP_202_ACCEPTED)
+async def create_classroom_task(
+    request: Request,
+    body: ClassroomTaskBody,
+    principal: Principal,
+    claims: DatabaseClaims,
+    _write_claims: WriteClaims,
+) -> ClassroomTaskResponse:
+    scope = SandboxScope.from_authenticated_request(principal, claims)
+    worker = _classroom_worker_for_scope(request, scope)
+    accepting_tasks = worker is not None and worker.accepting_tasks
+    factory = _sandbox_session_factory(request)
+    try:
+        async with factory.begin() as db:
+            task = await submit_classroom_task(
+                db,
+                scope,
+                source=body.source,
+                request_key=body.request_key,
+                accepting_tasks=accepting_tasks,
+            )
+            return _classroom_task_response(task)
+    except ClassroomTaskConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ClassroomQueueFull as error:
+        raise HTTPException(status_code=429, detail=str(error)) from error
+    except ClassroomUnavailable as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@router.get("/tasks/{task_id}")
+async def read_classroom_task(
+    task_id: UUID, db: DbSession, principal: Principal, claims: DatabaseClaims
+) -> ClassroomTaskResponse:
+    scope = SandboxScope.from_authenticated_request(principal, claims)
+    return _classroom_task_response(await get_classroom_task(db, scope, str(task_id)))
+
+
+@router.post("/tasks/{task_id}/cancel")
+async def request_classroom_task_cancellation(
+    request: Request,
+    task_id: UUID,
+    principal: Principal,
+    claims: DatabaseClaims,
+    _write_claims: WriteClaims,
+) -> ClassroomTaskResponse:
+    scope = SandboxScope.from_authenticated_request(principal, claims)
+    async with _sandbox_session_factory(request).begin() as db:
+        return _classroom_task_response(await cancel_classroom_task(db, scope, str(task_id)))
 
 
 @router.post("/execute")

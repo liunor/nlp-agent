@@ -1434,6 +1434,49 @@ class SandboxExecutionModel(Base):
     created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6), server_default=func.utc_timestamp(6), nullable=False)
 
 
+class SandboxClassroomQueueModel(Base):
+    """Singleton row that serializes classroom queue admission."""
+
+    __tablename__ = "nlp_sandbox_classroom_queue"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+
+
+class SandboxClassroomTaskModel(Base):
+    """Durable classroom submission, separate from the execution audit."""
+
+    __tablename__ = "nlp_sandbox_classroom_tasks"
+    __table_args__ = (
+        UniqueConstraint("owner_user_id", "workspace_id", "request_key", name="uq_sandbox_classroom_request"),
+        UniqueConstraint("active_owner_id", name="uq_sandbox_classroom_active_owner"),
+        Index("ix_sandbox_classroom_dispatch", "status", "created_at", "id"),
+        Index("ix_sandbox_classroom_expiry", "status", "wait_until"),
+        Index("ix_sandbox_classroom_runner", "runner_id", "runner_epoch", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID, primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(UUID, ForeignKey("nlp_users.id", ondelete="CASCADE"))
+    workspace_id: Mapped[str] = mapped_column(UUID, ForeignKey("nlp_workspaces.id", ondelete="CASCADE"))
+    auth_session_id: Mapped[str] = mapped_column(SESSION_IDENTIFIER)
+    authorization_version: Mapped[int] = mapped_column(BIGINT(unsigned=True))
+    active_owner_id: Mapped[str | None] = mapped_column(UUID)
+    request_key: Mapped[str] = mapped_column(SESSION_IDENTIFIER)
+    source: Mapped[str | None] = mapped_column(MEDIUMTEXT().with_variant(Text(), "sqlite"))
+    source_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6))
+    wait_until: Mapped[datetime] = mapped_column(DATETIME(fsp=6))
+    attempt_id: Mapped[str | None] = mapped_column(UUID)
+    runner_id: Mapped[str | None] = mapped_column(SESSION_IDENTIFIER)
+    runner_epoch: Mapped[str | None] = mapped_column(SESSION_IDENTIFIER)
+    attempt_deadline: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    start_requested: Mapped[bool] = mapped_column(Boolean, server_default="0")
+    output: Mapped[dict | None] = mapped_column(JSON)
+    artifact_ids: Mapped[list[str] | None] = mapped_column(JSON)
+    exit_reason: Mapped[str | None] = mapped_column(String(32))
+    result_ack_pending: Mapped[bool] = mapped_column(Boolean, server_default="0")
+
+
 class SandboxArtifactModel(Base):
     """Pointer-only artifact metadata; unsafe HTML is never trusted by the UI."""
 
