@@ -1,0 +1,271 @@
+"""Reconcile classroom tasks with a fixed, independently supervised Runner."""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+from datetime import UTC, timedelta
+import logging
+from typing import Awaitable, Callable
+from uuid import uuid4
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from server.infrastructure.mysql.models import SandboxClassroomQueueModel, SandboxClassroomTaskModel as Task
+
+from .classroom_tasks import _utc_now
+from .runner_contracts import ResidentRunner, RunnerAttempt, RunnerEvent, RunnerResult
+from .classroom_worker_services import authorize_classroom_task, publish_classroom_result
+
+
+ACTIVE_STATES = ("preparing", "running", "collecting", "recovering", "cancelling")
+OUTPUT_LIMIT = 64_000
+EVENT_PAGE_SIZE = 128
+logger = logging.getLogger(__name__)
+
+
+class ClassroomWorker:
+    """A poller bound to one Runner generation, with no lock held during RPC."""
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        runner: ResidentRunner,
+        *,
+        runner_id: str,
+        runner_epoch: str,
+        workspace_id: str | None = None,
+        authorize: Callable[[AsyncSession, Task], Awaitable[bool]] = authorize_classroom_task,
+        publish: Callable[[AsyncSession, Task, RunnerResult], Awaitable[None]] = publish_classroom_result,
+        slots: int = 2,
+        attempt_seconds: int = 60,
+    ) -> None:
+        if slots < 1 or attempt_seconds < 1:
+            raise ValueError("Classroom Worker requires positive slots and attempt deadline.")
+        self.session_factory = session_factory
+        self.runner = runner
+        self.runner_id = runner_id
+        self.runner_epoch = runner_epoch
+        self.workspace_id = workspace_id
+        self.authorize = authorize
+        self.publish = publish
+        self.slots = slots
+        self.attempt_seconds = attempt_seconds
+        self.accepting_tasks = False
+        self._poll_lock = asyncio.Lock()
+
+    async def run(self) -> None:
+        try:
+            while True:
+                try:
+                    await self.poll()
+                except Exception:
+                    logger.exception("classroom Runner reconciliation failed")
+                await asyncio.sleep(0.4)
+        finally:
+            self.accepting_tasks = False
+
+    async def poll(self) -> None:
+        async with self._poll_lock:
+            try:
+                async with asyncio.timeout(10):
+                    ready = await self.runner.ready()
+                pending = await self._claim_and_list(ready)
+                errors = []
+                for attempt in pending:
+                    try:
+                        async with asyncio.timeout(10):
+                            await self._reconcile(attempt)
+                    except Exception as error:
+                        errors.append(error)
+                if errors:
+                    raise ExceptionGroup("Classroom task reconciliation failed.", errors)
+            except Exception:
+                self.accepting_tasks = False
+                raise
+            self.accepting_tasks = ready
+
+    async def _claim_and_list(self, ready: bool) -> list[RunnerAttempt]:
+        async with self.session_factory.begin() as db:
+            queue = await db.get(SandboxClassroomQueueModel, 1, with_for_update=True)
+            if queue is None:
+                raise RuntimeError("Classroom task storage is unavailable.")
+            assigned = (
+                await db.scalars(
+                    select(Task).where(
+                        Task.runner_id == self.runner_id,
+                        Task.runner_epoch == self.runner_epoch,
+                        Task.status.in_(ACTIVE_STATES) | Task.result_ack_pending.is_(True),
+                    )
+                )
+            ).all()
+            attempts = [self._attempt(task) for task in assigned]
+            available = self.slots - sum(task.status in ACTIVE_STATES for task in assigned)
+            now = _utc_now()
+            await db.execute(
+                update(Task).where(Task.status == "queued", Task.wait_until <= now)
+                .values(status="expired", active_owner_id=None, source=None)
+            )
+            if not ready or available <= 0:
+                return attempts
+
+            filters = [Task.status == "queued", Task.wait_until > now]
+            if self.workspace_id is not None:
+                filters.append(Task.workspace_id == self.workspace_id)
+            waiting = (
+                await db.scalars(
+                    select(Task)
+                    .where(*filters)
+                    .order_by(Task.created_at, Task.id)
+                    .limit(available)
+                    .with_for_update(skip_locked=True)
+                )
+            ).all()
+            for task in waiting:
+                task.attempt_id = str(uuid4())
+                task.runner_id = self.runner_id
+                task.runner_epoch = self.runner_epoch
+                task.attempt_deadline = now + timedelta(seconds=self.attempt_seconds)
+                task.status = "preparing"
+                attempts.append(self._attempt(task))
+            return attempts
+
+    def _attempt(self, task: Task) -> RunnerAttempt:
+        if task.attempt_id is None:
+            raise RuntimeError("Classroom task is missing its Runner attempt.")
+        return RunnerAttempt(task.id, task.attempt_id, 1, self.runner_id, self.runner_epoch)
+
+    async def _task(self, db: AsyncSession, attempt: RunnerAttempt, *, lock: bool = False) -> Task | None:
+        query = select(Task).where(
+            Task.id == attempt.task_id,
+            Task.attempt_id == attempt.attempt_id,
+            Task.runner_id == attempt.runner_id,
+            Task.runner_epoch == attempt.runner_epoch,
+        )
+        return await db.scalar(query.with_for_update() if lock else query)
+
+    async def _reconcile(self, attempt: RunnerAttempt) -> None:
+        async with self.session_factory() as db:
+            task = await self._task(db, attempt)
+            if task is None:
+                return
+            ack_pending = task.result_ack_pending
+            state = task.status
+            deadline = task.attempt_deadline
+            start_requested = task.start_requested
+            cursor = (task.output or {}).get("sequence", 0)
+            authorized = state not in ACTIVE_STATES or await self.authorize(db, task)
+        if ack_pending:
+            await self._acknowledge(attempt)
+            return
+        if state not in ACTIVE_STATES or deadline is None:
+            return
+
+        remote = await self.runner.status(attempt)
+        if not authorized or state == "cancelling" or (deadline <= _utc_now() and (remote is None or not remote.cleanup_confirmed)):
+            await self.runner.cancel(attempt)
+            remote = await self.runner.status(attempt)
+        elif remote is None and start_requested:
+            # An earlier start may have run. Keep its budget and identity until
+            # the original Runner confirms cleanup or the deadline is reached.
+            async with self.session_factory.begin() as db:
+                task = await self._task(db, attempt, lock=True)
+                if task is not None and task.status in ACTIVE_STATES and task.status != "cancelling":
+                    task.status = "recovering"
+            return
+        elif remote is None or remote.state == "reserved":
+            reservation = await self.runner.reserve(
+                attempt, profile_version="python-base", expires_at=deadline.replace(tzinfo=UTC)
+            )
+            source = await self._prepare_start(attempt)
+            if source is None:
+                await self.runner.cancel(attempt)
+                return
+            await self.runner.start(reservation, source=source, inputs=())
+            return
+
+        if remote is None:
+            return
+        events = await self.runner.events(attempt, after=cursor, limit=EVENT_PAGE_SIZE)
+        result = await self.runner.result(attempt) if remote.cleanup_confirmed else None
+        async with self.session_factory.begin() as db:
+            task = await self._task(db, attempt, lock=True)
+            if task is None or task.status not in ACTIVE_STATES:
+                return
+            task.output = self._append_events(task.output or {}, events, retain_text=authorized)
+            if not authorized:
+                task.status = "cancelling"
+                task.output = {
+                    "sequence": task.output["sequence"],
+                    "started_at": task.output.get("started_at"),
+                }
+            if remote.state in {"running", "collecting"} and task.status != "cancelling":
+                task.status = remote.state
+            finalized = result is not None and task.output["sequence"] == result.last_event_sequence
+            if finalized:
+                assert result is not None
+                authorized = await self.authorize(db, task)
+                if authorized and task.status != "cancelling":
+                    for stream in ("stdout", "stderr"):
+                        tail = bytes.fromhex(task.output.pop(f"{stream}_tail", ""))
+                        task.output[stream] += tail.decode("utf-8", errors="replace")
+                task.exit_reason = result.reason
+                if authorized:
+                    task.output["peak_memory_bytes"] = result.peak_memory_bytes
+                if not authorized or task.status == "cancelling" or result.reason == "cancelled":
+                    task.status = "cancelled"
+                elif result.reason == "timed_out":
+                    task.status = "timed_out"
+                else:
+                    task.status = "completed" if result.reason == "exited" and result.exit_code == 0 else "failed"
+                await self.publish(db, task, result)
+                if not authorized:
+                    task.output = None
+                task.source = None
+                task.active_owner_id = None
+                task.result_ack_pending = True
+        if finalized:
+            await self._acknowledge(attempt)
+
+    async def _prepare_start(self, attempt: RunnerAttempt) -> str | None:
+        async with self.session_factory.begin() as db:
+            task = await self._task(db, attempt, lock=True)
+            if task is None or task.status != "preparing" or task.source is None:
+                return None
+            if task.wait_until <= _utc_now() or not await self.authorize(db, task):
+                task.status = "cancelling"
+                return None
+            task.start_requested = True
+            return task.source
+
+    async def _acknowledge(self, attempt: RunnerAttempt) -> None:
+        await self.runner.acknowledge_result(attempt)
+        async with self.session_factory.begin() as db:
+            task = await self._task(db, attempt, lock=True)
+            if task is not None:
+                task.result_ack_pending = False
+
+    @staticmethod
+    def _append_events(output: dict, events: tuple[RunnerEvent, ...], *, retain_text: bool) -> dict:
+        output = {"sequence": 0, "bytes": 0, "stdout": "", "stderr": "", "truncated": False, **output}
+        for event in events:
+            if event.sequence <= output["sequence"]:
+                continue
+            if event.sequence != output["sequence"] + 1:
+                break
+            output["sequence"] = event.sequence
+            if event.kind == "started":
+                output["started_at"] = _utc_now().isoformat()
+            elif event.kind == "output_truncated":
+                output["truncated"] = True
+            elif retain_text and event.kind in {"stdout", "stderr"}:
+                remaining = OUTPUT_LIMIT - output["bytes"]
+                data = event.content[:remaining]
+                output["bytes"] += len(data)
+                output["truncated"] |= len(data) < len(event.content)
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                decoder.setstate((bytes.fromhex(output.get(f"{event.kind}_tail", "")), 0))
+                output[event.kind] += decoder.decode(data, final=False)
+                output[f"{event.kind}_tail"] = decoder.getstate()[0].hex()
+        return output

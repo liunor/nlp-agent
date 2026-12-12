@@ -7,6 +7,62 @@ separate HTTP cookie jar, WebSocket, and conversation. Provision the accounts
 named by `username_format` before running it; use the same test-only password
 for them via the profile's password environment variable.
 
+## Resident Runner classroom capacity
+
+For local simulation, run the classroom task, Runner client and load harness
+tests together. The task lifecycle test uses the production task routes, Worker
+and HTTP client with SQLite and an in-process Runner simulator. The simulator
+returns predefined events and results and can drop start and acknowledgement
+responses after recording the operation. The load harness tests exercise the
+staged workload, stop conditions and reporting with synthetic responses.
+
+```powershell
+uv run pytest -q tests/test_sandbox_classroom_tasks.py tests/test_sandbox_runner_client.py tests/test_classroom_sandbox_load.py
+```
+
+Linux process isolation, MySQL concurrency, Runner generation replacement and
+real capacity measurements remain deployment verification items.
+
+Run the sandbox-specific profile against a provisioned test or staging
+deployment with the Runner configured for the test workspace. Use distinct
+synthetic accounts whose login sessions select that workspace. The command
+starts at two students, then proceeds to eight and forty if the previous
+stage completes. Use `--max-students 2` for a smoke run.
+
+```powershell
+$env:T07_TEST_PASSWORD = 'a-test-only-password'
+uv run python -m tests.load.classroom_sandbox --base-url https://classroom-test.example --profile tests/load/profiles/t07-50-users.json --max-students 40 --waves 2
+```
+
+Each wave rotates light, Matplotlib and scikit-learn scripts. Reports include
+admissions, rejections, terminal outcomes, P50/P95 by stage and workload,
+sample counts, and any reported task peak memory. The start, output and
+cleanup times measure when the polling client first observes each milestone.
+A missing marker, required plot artifact, or cleanup confirmation fails the
+stage. The command emits JSON and exits nonzero on a failed stage.
+
+Each stage samples the home page and the signed-in session list for five
+seconds before submitting tasks, then samples them again during execution.
+Use `--baseline-seconds` to extend the baseline. The `site_baseline` and
+`site_under_load` reports include HTTP status counts, transport errors and
+latency percentiles for successful responses. Short waves can yield few
+samples, so report the sample counts alongside the percentiles.
+
+Collect Runner cgroup, container lifecycle and host resource measurements
+on the test node during each run. Use those measurements with the JSON report
+to determine capacity and check resource cleanup over repeated waves.
+
+Use `--endurance-tasks 1000` to run the light script in batches of two after
+the selected classroom stages pass. The report includes a checkpoint every
+50 submissions and stops on the first failed batch. It reports accepted tasks
+whose cleanup was not observed and task peak memory per checkpoint.
+
+On the test node, add `--runner-container-id <full-id>` to capture the same
+Runner container's Docker memory and PID counts before the endurance run
+and at each checkpoint. Run with the Docker context that owns that container.
+These snapshots do not cover cgroup residue, open file descriptors or transient
+container lifecycle events. Record those separately when accepting the deployment.
+
 Run the fake OpenAI-compatible model on loopback and point the test deployment's
 model endpoint at it. Do not configure real Provider credentials for the large
 load profile. The fake server's mode-control API is loopback-only and requires

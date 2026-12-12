@@ -99,6 +99,7 @@ vi.mock("@/platform/http/api", () => ({
     createSession: vi.fn().mockResolvedValue({ session_id: "session_1", user_id: "user", workspace_id: "default", channel: "web" }),
     listTurns: stream.listTurns,
     deleteSession: vi.fn(), updateSettings: stream.updateSettings,
+    getClassroomMode: vi.fn().mockResolvedValue({ enabled: false, accepting_tasks: false }),
     ensureSandboxLease: stream.ensureSandboxLease,
     getSandboxUsage: stream.getSandboxUsage,
     executeSandbox: stream.executeSandbox,
@@ -305,7 +306,7 @@ describe("student stream rendering", () => {
     render(<App />);
 
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
     fireEvent.click(screen.getByRole("button", { name: "显示工具列表" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "打开知识教材工具" }));
 
@@ -328,11 +329,11 @@ describe("student stream rendering", () => {
     render(<App />);
 
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
 
     expect(screen.getByRole("tab", { name: "代码沙箱" })).toBeVisible();
     expect(screen.getByText("Code Runner")).toBeVisible();
-    expect(screen.getByText(/当前会话使用隔离运行环境/)).toBeVisible();
+    expect(await screen.findByText(/当前会话使用隔离运行环境/)).toBeVisible();
     await waitFor(() => expect(stream.ensureSandboxLease).toHaveBeenCalledTimes(1));
   });
 
@@ -340,7 +341,7 @@ describe("student stream rendering", () => {
     render(<App />);
 
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
     const runButton = screen.getByRole("button", { name: "运行代码" });
     expect(runButton).not.toBeDisabled();
 
@@ -409,7 +410,7 @@ describe("student stream rendering", () => {
   it("keeps the kernel status in the environment strip when the workbench is expanded", async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
     const editor = screen.getByRole("region", { name: "代码工作台" });
     const status = editor.querySelector(".sandbox-runtime-status");
     expect(status).not.toBeNull();
@@ -435,7 +436,7 @@ describe("student stream rendering", () => {
     stream.executeSandbox.mockResolvedValueOnce({ status: "completed", stdout: "ok\n", stderr: "", execution_metrics: { duration_ms: 48, output_bytes: 12 } });
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
     await waitFor(() => expect(stream.ensureSandboxLease).toHaveBeenCalledTimes(1));
 
     const editor = screen.getByRole("region", { name: "代码工作台" });
@@ -461,7 +462,7 @@ describe("student stream rendering", () => {
     stream.executeSandbox.mockClear();
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
     fireEvent.change(screen.getByRole("textbox", { name: "沙箱代码" }), { target: { value: "x = 1\nx + 1" } });
     fireEvent.click(screen.getByRole("button", { name: "运行代码" }));
     await waitFor(() => expect(stream.executeSandbox).toHaveBeenCalledWith("x = 1\nx + 1", null));
@@ -473,7 +474,7 @@ describe("student stream rendering", () => {
     render(<App />);
 
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
 
     const editor = screen.getByRole("region", { name: "代码工作台" });
     expect(editor).toHaveAttribute("data-editor-theme", "light");
@@ -493,14 +494,14 @@ describe("student stream rendering", () => {
     const first = render(<App />);
 
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
     fireEvent.click(screen.getByRole("button", { name: "深色" }));
     expect(screen.getByRole("region", { name: "代码工作台" })).toHaveAttribute("data-editor-theme", "dark");
     first.unmount();
 
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
     expect(screen.getByRole("region", { name: "代码工作台" })).toHaveAttribute("data-editor-theme", "dark");
   });
 
@@ -509,7 +510,7 @@ describe("student stream rendering", () => {
     render(<App />);
 
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
     const editor = screen.getByRole("region", { name: "代码工作台" });
     const input = screen.getByRole("textbox", { name: "沙箱代码" }) as HTMLTextAreaElement;
 
@@ -533,7 +534,7 @@ describe("student stream rendering", () => {
     render(<App />);
 
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
     fireEvent.change(screen.getByRole("textbox", { name: "沙箱代码" }), { target: { value: "print('download')" } });
     fireEvent.click(screen.getByRole("button", { name: "下载代码" }));
 
@@ -548,7 +549,7 @@ describe("student stream rendering", () => {
     render(<App />);
 
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
     fireEvent.change(screen.getByRole("textbox", { name: "沙箱代码" }), { target: { value: "total = sum(range(5))" } });
     fireEvent.click(screen.getByRole("button", { name: "复制代码" }));
     expect(writeText).toHaveBeenCalledWith("total = sum(range(5))");
@@ -602,7 +603,7 @@ describe("student stream rendering", () => {
     render(<App />);
 
     fireEvent.click(await screen.findByRole("button", { name: "打开工具侧栏" }));
-    fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开代码沙箱工具" })); });
 
     const workbench = screen.getByRole("region", { name: "代码工作台" });
     const titlebar = workbench.querySelector(".sandbox-workbench-titlebar") as HTMLElement;

@@ -1,8 +1,15 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { ToolDock } from "./ToolDock";
 
-const mocks = vi.hoisted(() => ({ lease: vi.fn(), usage: vi.fn(), execute: vi.fn(), restart: vi.fn() }));
-vi.mock("@/platform/http/api", () => ({ api: { ensureSandboxLease: mocks.lease, getSandboxUsage: mocks.usage, executeSandbox: mocks.execute, restartSandbox: mocks.restart } }));
+const mocks = vi.hoisted(() => ({
+  lease: vi.fn(), usage: vi.fn(), execute: vi.fn(), restart: vi.fn(),
+  mode: vi.fn(), submit: vi.fn(), task: vi.fn(), cancel: vi.fn(), artifact: vi.fn(),
+}));
+vi.mock("@/platform/http/api", () => ({ api: {
+  ensureSandboxLease: mocks.lease, getSandboxUsage: mocks.usage, executeSandbox: mocks.execute, restartSandbox: mocks.restart,
+  getClassroomMode: mocks.mode, submitClassroomTask: mocks.submit, getClassroomTask: mocks.task, cancelClassroomTask: mocks.cancel,
+  getSandboxArtifactUrl: mocks.artifact,
+} }));
 vi.mock("./FilesPanel", () => ({ FilesPanel: () => null }));
 vi.mock("./SandboxArtifactFrame", () => ({ SandboxArtifactFrame: () => null }));
 
@@ -21,11 +28,11 @@ it("shows stdout and a readable traceback together without terminal escape codes
   expect(output.textContent).toBe("中文输出 😀\nValueError: 中文错误");
 });
 
-function showSandbox() {
+function showSandbox(userId: string | null = null) {
   return render(<ToolDock open expanded={false} openTools={["sandbox"]} activeTool="sandbox" toolMenuOpen={false}
     onToolMenuOpenChange={vi.fn()} onOpenTool={vi.fn()} onReorderTools={vi.fn()} onCloseTool={vi.fn()}
     onActiveToolChange={vi.fn()} onExplainCode={vi.fn()} learningPanel={null} knowledgeBookPanel={null}
-    whiteboardPanel={null} filesUserId={null} filesWorkspaceId="default" />);
+    whiteboardPanel={null} filesUserId={userId} filesWorkspaceId="default" />);
 }
 
 beforeEach(() => {
@@ -34,8 +41,63 @@ beforeEach(() => {
   mocks.usage.mockReset();
   mocks.execute.mockReset();
   mocks.restart.mockReset();
+  mocks.mode.mockReset();
+  mocks.submit.mockReset();
+  mocks.task.mockReset();
+  mocks.cancel.mockReset();
+  mocks.artifact.mockReset();
+  sessionStorage.clear();
 });
 afterEach(() => { vi.useRealTimers(); });
+
+it("submits, restores and cancels a classroom task without acquiring a Kernel", async () => {
+  const task = { task_id: "classroom-task", status: "queued", created_at: "2026-12-11", wait_until: "2026-12-11" };
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });
+  mocks.submit.mockResolvedValue(task);
+  mocks.task.mockResolvedValue(task);
+  mocks.cancel.mockResolvedValue({ ...task, status: "cancelled" });
+  const panel = showSandbox("student");
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "运行代码" }));
+  await act(async () => {});
+  expect(mocks.submit).toHaveBeenCalledWith(expect.any(String), expect.any(String));
+  expect(mocks.task).toHaveBeenCalledWith("classroom-task");
+  panel.unmount();
+  showSandbox("student");
+  await act(async () => {});
+  expect(mocks.task).toHaveBeenCalledTimes(2);
+  fireEvent.click(screen.getByRole("button", { name: "取消任务" }));
+  await act(async () => {});
+  expect(mocks.cancel).toHaveBeenCalledWith("classroom-task");
+  expect(screen.getByRole("button", { name: "取消任务" })).toBeDisabled();
+  expect(mocks.lease).not.toHaveBeenCalled();
+});
+
+it("keeps the classroom mode when the worker temporarily stops accepting tasks", async () => {
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: false });
+  showSandbox("student");
+  await act(async () => {});
+  expect(screen.getByRole("button", { name: "运行代码" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "重试连接" })).toBeVisible();
+  expect(mocks.lease).not.toHaveBeenCalled();
+});
+
+it("shows the terminal classroom output and requests access to its artifacts", async () => {
+  const task = { task_id: "result-task", status: "queued", created_at: "2026-12-11", wait_until: "2026-12-11" };
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });
+  mocks.submit.mockResolvedValue(task);
+  mocks.task.mockResolvedValue({
+    ...task, status: "completed", stdout: "课堂输出", stderr: "", output_truncated: true, artifact_ids: ["report"],
+  });
+  mocks.artifact.mockResolvedValue({ url: "https://artifacts.example/report" });
+  showSandbox("student");
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "运行代码" }));
+  await act(async () => {});
+  expect(screen.getByText("课堂输出")).toBeVisible();
+  expect(screen.getByText("输出已截断。")).toBeVisible();
+  expect(mocks.artifact).toHaveBeenCalledWith("report");
+});
 
 it.each([400, 401, 403, 404])("stops automatically retrying terminal HTTP %i", async (status) => {
   mocks.lease.mockRejectedValue(Object.assign(new Error("rejected"), { status }));
