@@ -163,7 +163,17 @@ class ClassroomWorker:
             return
 
         remote = await self.runner.status(attempt)
-        if not authorized or state == "cancelling" or (deadline <= _utc_now() and (remote is None or not remote.cleanup_confirmed)):
+        deadline_reached = deadline <= _utc_now() and (remote is None or not remote.cleanup_confirmed)
+        if deadline_reached and authorized and state != "cancelling":
+            # Persist the reason before the RPC so a lost cancel response is recoverable.
+            async with self.session_factory.begin() as db:
+                task = await self._task(db, attempt, lock=True)
+                if task is None or task.status not in ACTIVE_STATES:
+                    return
+                if task.status != "cancelling":
+                    task.exit_reason = "timed_out"
+                    task.status = "cancelling"
+        if not authorized or state == "cancelling" or deadline_reached:
             await self.runner.cancel(attempt)
             remote = await self.runner.status(attempt)
         elif remote is None and start_requested:
@@ -210,13 +220,14 @@ class ClassroomWorker:
                     for stream in ("stdout", "stderr"):
                         tail = bytes.fromhex(task.output.pop(f"{stream}_tail", ""))
                         task.output[stream] += tail.decode("utf-8", errors="replace")
-                task.exit_reason = result.reason
+                timed_out = task.exit_reason == "timed_out" or result.reason == "timed_out"
+                task.exit_reason = "timed_out" if timed_out else result.reason
                 if authorized:
                     task.output["peak_memory_bytes"] = result.peak_memory_bytes
-                if not authorized or task.status == "cancelling" or result.reason == "cancelled":
-                    task.status = "cancelled"
-                elif result.reason == "timed_out":
+                if authorized and timed_out:
                     task.status = "timed_out"
+                elif not authorized or task.status == "cancelling" or result.reason == "cancelled":
+                    task.status = "cancelled"
                 else:
                     task.status = "completed" if result.reason == "exited" and result.exit_code == 0 else "failed"
                 await self.publish(db, task, result)

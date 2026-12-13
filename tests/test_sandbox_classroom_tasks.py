@@ -166,6 +166,19 @@ async def test_classroom_task_http_lifecycle():
             assert third_result["status"] == "cancelled"
             assert third_result["cleanup_confirmed"]
             assert len(simulator.acknowledged) == 2
+
+            fourth = await client.post(endpoint, json={**submission, "request_key": "request-4"})
+            fourth_id = fourth.json()["task_id"]
+            await worker.poll()
+            await worker.poll()
+            async with factory.begin() as db:
+                overdue = await db.get(SandboxClassroomTaskModel, fourth_id)
+                overdue.attempt_deadline = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+            await worker.poll()
+            timeout_result = (await client.get(f"{endpoint}/{fourth_id}")).json()
+            assert timeout_result["status"] == "timed_out"
+            assert timeout_result["cleanup_confirmed"]
+            assert len(simulator.acknowledged) == 3
         async with factory() as db:
             stored = await db.get(SandboxClassroomTaskModel, task["task_id"])
             assert stored.source is None

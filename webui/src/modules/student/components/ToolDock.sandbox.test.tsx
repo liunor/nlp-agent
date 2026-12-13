@@ -73,6 +73,29 @@ it("submits, restores and cancels a classroom task without acquiring a Kernel", 
   expect(mocks.lease).not.toHaveBeenCalled();
 });
 
+it("ignores a late cancellation response after a new classroom task starts", async () => {
+  const first = { task_id: "first", status: "running" };
+  const second = { task_id: "second", status: "running" };
+  let finishCancel!: () => void;
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });
+  mocks.submit.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+  mocks.task.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, status: "completed" }).mockResolvedValue(second);
+  mocks.cancel.mockImplementation(() => new Promise((resolve) => {
+    finishCancel = () => resolve({ ...first, status: "cancelled" });
+  }));
+  showSandbox("student");
+  await act(async () => {});
+  const run = screen.getByRole("button", { name: "运行代码" });
+  await act(async () => { fireEvent.click(run); });
+  fireEvent.click(screen.getByRole("button", { name: "取消任务" }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+  await act(async () => { fireEvent.click(run); });
+  expect(mocks.task).toHaveBeenLastCalledWith("second");
+  await act(async () => { finishCancel(); });
+  expect(run).toBeDisabled();
+  expect(screen.getByRole("button", { name: "取消任务" })).toBeEnabled();
+});
+
 it("keeps the classroom mode when the worker temporarily stops accepting tasks", async () => {
   mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: false });
   showSandbox("student");

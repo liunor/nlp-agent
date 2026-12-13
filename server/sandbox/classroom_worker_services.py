@@ -74,10 +74,10 @@ async def publish_classroom_result(
         owner_user_id=task.owner_user_id, workspace_id=task.workspace_id, actor_type="browser",
         code_hash=task.source_hash, status=task.status, generation=task.authorization_version,
         started_at=datetime.fromisoformat(started_at), completed_at=datetime.now(UTC).replace(tzinfo=None),
-        exit_reason=result.reason, resource_summary_json={"peak_memory_bytes": result.peak_memory_bytes},
+        exit_reason=task.exit_reason or result.reason, resource_summary_json={"peak_memory_bytes": result.peak_memory_bytes},
     ))
     await db.flush()
-    if task.status == "cancelled" or not result.artifacts:
+    if task.status != "completed" or not result.artifacts:
         return
     store_root = settings.NLP_AGENT_SANDBOX_ARTIFACT_STORE_ROOT.strip()
     if not store_root:

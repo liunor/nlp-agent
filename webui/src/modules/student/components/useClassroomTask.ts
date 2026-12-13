@@ -129,7 +129,12 @@ export function useClassroomTask(userId: string | null, workspaceId?: string) {
     setCancelling(true);
     try {
       const view = await api.cancelClassroomTask(taskId);
-      if (mounted.current) setTask(view);
+      if (mounted.current) {
+        setTask((current) => {
+          if (current && (current.task_id !== taskId || terminal.has(current.status))) return current;
+          return view;
+        });
+      }
     } catch {
       if (mounted.current) setError("取消请求失败，请重试。");
     } finally {
