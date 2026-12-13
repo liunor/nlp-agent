@@ -722,6 +722,10 @@ def create_app(
             classroom_worker = ClassroomWorker(
                 gateway.authorization_session_factory, classroom_runner,
                 runner_id=runner_id, runner_epoch=runner_epoch, workspace_id=runner_workspace,
+                drain=settings.NLP_AGENT_CLASSROOM_DRAIN, slots=settings.NLP_AGENT_CLASSROOM_SLOTS,
+                profile_version=settings.NLP_AGENT_CLASSROOM_PROFILE,
+                budget=(settings.NLP_AGENT_CLASSROOM_CPU_MILLI, settings.NLP_AGENT_CLASSROOM_MEMORY_MIB,
+                        settings.NLP_AGENT_CLASSROOM_PIDS),
             )
         app.state.classroom_task_worker = classroom_worker
         classroom_reconciler = (

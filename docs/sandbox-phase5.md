@@ -88,6 +88,48 @@ the endpoint and credentials at startup. A configured pilot stays in classroom
 mode while the Runner is unhealthy, and only admits submissions when the worker
 reports readiness.
 
+### Classroom inputs and capacity
+
+Apply Alembic revision `20261213_classroom_inputs` before deploying the new
+Worker. The optional `inputs` field on a task contains up to 16 objects with
+`path` (one filename), `sha256` and `content_b64`. The decoded total is at most
+1 MiB. Use HTTPS for browser file hashing. Only files chosen in the browser
+are submitted. Changing a filename or its content requires a new request key.
+Terminal transitions erase snapshots and source. The audit code hash remains
+the SHA-256 of the source alone. Compose defaults Web artifact storage to
+`/app/.data/classroom-artifacts` on the existing data volume.
+
+| Web setting | Default | Meaning |
+| --- | --- | --- |
+| `NLP_AGENT_CLASSROOM_PROFILE` | `python-base` | Snapshot at submission. Base reserves 500 millicores, 256 MiB and 32 PIDs. `python-heavy` reserves 1000, 1024 and 64. |
+| `NLP_AGENT_CLASSROOM_SLOTS` | 2 | Maximum active tasks per Runner generation |
+| `NLP_AGENT_CLASSROOM_CPU_MILLI` | 1000 | Scheduling budget in millicores |
+| `NLP_AGENT_CLASSROOM_MEMORY_MIB` | 1024 | Scheduling budget in MiB |
+| `NLP_AGENT_CLASSROOM_PIDS` | 64 | Scheduling budget in processes |
+| `NLP_AGENT_CLASSROOM_DRAIN` | false | Refuse new tasks while completing queued work and pending acknowledgements |
+
+These are admission estimates for one Runner. The execution node must independently
+enforce limits. The local fixture accepts only the base profile. Do not change
+budgets, workspace or generation while work remains. Before reverting to Kernel
+mode, set drain on every Web replica, restart Web with the same Runner settings,
+then check the following query for the pilot workspace using a bound parameter:
+
+```sql
+SELECT status, COUNT(*) FROM nlp_sandbox_classroom_tasks
+WHERE workspace_id = :workspace_id AND
+  (status IN ('queued','preparing','running','collecting','recovering','cancelling')
+   OR result_ack_pending = 1)
+GROUP BY status;
+```
+
+Wait for zero rows and verify the Runner has no pending results before removing
+the connection settings and restarting Web. The Kernel has different capacity
+requirements. Keep the forward migration. A replacement generation blocks
+dispatch while the previous generation has unfinished work. Restore the original
+generation for reconciliation where possible. If cleanup cannot be confirmed,
+keep admission closed and investigate on the execution node. Never clear an
+assignment based solely on a lost connection.
+
 ### Runner HTTPS protocol
 
 Web sends JSON with bearer authentication to `POST /v1/runner/{operation}`.

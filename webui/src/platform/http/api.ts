@@ -333,6 +333,12 @@ export interface FileDistributionHistoryItem {
 }
 
 
+export interface ClassroomInput {
+  path: string;
+  sha256: string;
+  content_b64: string;
+}
+
 export interface ClassroomTask {
   task_id: string;
   status: "queued" | "preparing" | "running" | "collecting" | "recovering" | "cancelling" | "completed" | "failed" | "cancelled" | "expired" | "timed_out";
@@ -489,9 +495,9 @@ export const api = {
   listDistributionHistory: (limit = 50) =>
     request<{ items: FileDistributionHistoryItem[] }>(`/storage/distribution-history?limit=${limit}`),
   getClassroomMode: () => request<{ enabled: boolean; accepting_tasks: boolean }>("/sandbox/classroom-mode"),
-  submitClassroomTask: (source: string, requestKey: string) =>
+  submitClassroomTask: (source: string, requestKey: string, inputs?: ClassroomInput[]) =>
     request<ClassroomTask>("/sandbox/tasks", {
-      method: "POST", body: JSON.stringify({ source, request_key: requestKey }),
+      method: "POST", body: JSON.stringify({ source, request_key: requestKey, inputs }),
     }),
   getClassroomTask: (taskId: string) => request<ClassroomTask>(`/sandbox/tasks/${encodeURIComponent(taskId)}`),
   cancelClassroomTask: (taskId: string) =>

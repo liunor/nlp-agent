@@ -26,6 +26,20 @@ function errorStatus(error: unknown) {
   return typeof error === "object" && error && "status" in error ? Number(error.status) : 0;
 }
 
+async function snapshotFiles(files: File[]) {
+  if (files.length > 16 || files.reduce((size, file) => size + file.size, 0) > 1048576) {
+    throw new Error("最多选择 16 个文件，合计不得超过 1 MiB。");
+  }
+  return Promise.all(files.map(async (file) => {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const sha256 = Array.from(digest, (n) => n.toString(16).padStart(2, "0")).join("");
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return { path: file.name, sha256, content_b64: btoa(binary) };
+  }));
+}
+
 export function useClassroomTask(userId: string | null, workspaceId?: string) {
   const storageKey = userId ? `nova.classroom.task.${JSON.stringify([userId, workspaceId])}` : null;
   const [taskId, setTaskId] = useState(() => storedTask(storageKey));
@@ -38,6 +52,7 @@ export function useClassroomTask(userId: string | null, workspaceId?: string) {
   const [cancelling, setCancelling] = useState(false);
   const pending = useRef(false);
   const cancelPending = useRef(false);
+  const [files, setFiles] = useState<File[]>([]);
   const retry = useRef<{ source: string; key: string } | null>(null);
   const mounted = useRef(false);
 
@@ -107,8 +122,12 @@ export function useClassroomTask(userId: string | null, workspaceId?: string) {
     setSubmitting(true);
     setError("");
     try {
-      if (retry.current?.source !== source) retry.current = { source, key: crypto.randomUUID() };
-      const view = await api.submitClassroomTask(source, retry.current.key);
+      const inputs = await snapshotFiles(files);
+      const fingerprint = JSON.stringify([source, inputs.map(({ path, sha256 }) => [path, sha256])]);
+      if (retry.current?.source !== fingerprint) retry.current = { source: fingerprint, key: crypto.randomUUID() };
+      const view = inputs.length
+        ? await api.submitClassroomTask(source, retry.current.key, inputs)
+        : await api.submitClassroomTask(source, retry.current.key);
       storeTask(storageKey, view.task_id);
       retry.current = null;
       if (mounted.current) {
@@ -148,7 +167,7 @@ export function useClassroomTask(userId: string | null, workspaceId?: string) {
   }
 
   return {
-    mode, accepting, busy, error, run, cancel, retryMode,
+    mode, accepting, busy, error, run, cancel, retryMode, setFiles,
     task,
     active: Boolean(taskId && !finished),
     canCancel: Boolean(taskId && !finished && !cancelling && task?.status !== "cancelling"),

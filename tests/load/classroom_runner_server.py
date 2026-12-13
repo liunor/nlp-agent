@@ -41,7 +41,7 @@ def serve():
         def do_POST(self):
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 200000:
+                if not 0 < length <= 2_000_000:
                     return self.send_error(413)
                 data = self.rfile.read(length)
                 request = httpx.Request(

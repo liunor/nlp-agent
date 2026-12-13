@@ -69,6 +69,7 @@ class FakeClassroomRunner:
         if operation == "start":
             if body["reservation_token"] != current.token or current.state == "cancelled":
                 return httpx.Response(409)
+            self.last_inputs = body["inputs"]
             source = body["source"]
             if source not in self.scenarios:
                 return httpx.Response(422)

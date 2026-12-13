@@ -90,6 +90,12 @@ class Settings(BaseSettings):
     # In-process execution is deliberately opt-in.  It exists solely for
     # Phase 1 local Workbench development and is unsafe for untrusted code.
     NLP_AGENT_SANDBOX_RUNTIME_MODE: str = "disabled"
+    NLP_AGENT_CLASSROOM_DRAIN: bool = False
+    NLP_AGENT_CLASSROOM_PROFILE: str = "python-base"
+    NLP_AGENT_CLASSROOM_SLOTS: int = 2
+    NLP_AGENT_CLASSROOM_CPU_MILLI: int = 1000
+    NLP_AGENT_CLASSROOM_MEMORY_MIB: int = 1024
+    NLP_AGENT_CLASSROOM_PIDS: int = 64
     NLP_AGENT_CLASSROOM_RUNNER_URL: str = ""
     NLP_AGENT_CLASSROOM_RUNNER_TOKEN_FILE: str = ""
     NLP_AGENT_CLASSROOM_RUNNER_ID: str = ""

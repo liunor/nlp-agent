@@ -50,6 +50,18 @@ beforeEach(() => {
 });
 afterEach(() => { vi.useRealTimers(); });
 
+it("rejects oversized classroom inputs before sending a task", async () => {
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });
+  showSandbox("student");
+  await act(async () => {});
+  const file = new File([new Uint8Array(1048577)], "large.csv");
+  fireEvent.change(screen.getByLabelText(/输入文件/), { target: { files: [file] } });
+  fireEvent.click(screen.getByRole("button", { name: "运行代码" }));
+  await act(async () => {});
+  expect(mocks.submit).not.toHaveBeenCalled();
+  expect(screen.getByText(/合计不得超过/)).toBeInTheDocument();
+});
+
 it("submits, restores and cancels a classroom task without acquiring a Kernel", async () => {
   const task = { task_id: "classroom-task", status: "queued", created_at: "2026-12-11", wait_until: "2026-12-11" };
   mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });

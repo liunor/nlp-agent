@@ -173,3 +173,35 @@ loopback port. It generates disposable TLS credentials and stops its own contain
 on exit. The worker uses in-memory SQLite, mock authorization and publication.
 The HTTPS simulator returns canned output for completion, cancellation and
 artifact checks. It never executes submitted code or verifies production isolation.
+
+### Trusted local execution
+
+Run `python -m tests.load.classroom_docker --local` to exercise the Worker and
+HTTPS protocol with fixed repository fixtures in fresh Python processes.
+The test rejects unknown scripts, repeats start, times out a sleeping process,
+cancels another and reads a CSV to produce an artifact. The supervisor journals
+attempts and unacknowledged results in SQLite on temporary storage. It survives
+a process restart with the same journal, but removing the container loses it.
+An interrupted running attempt requires cleanup verification and blocks admission.
+Never expose this test endpoint to students. It shares the container kernel,
+filesystem, UID and network with the supervisor. There is no per-task jail.
+
+Run `python -m tests.load.classroom_docker --benchmark` for an offline microbenchmark
+with two slots, one CPU, 256 MiB and 64 PIDs. The process fixture runs without
+HTTP, Worker, database, browser or per-task isolation. Times are milliseconds
+from wave submission to process launch, first pipe output and completed cleanup.
+Each pair reports P50 / P95. The 1,000-task run uses 25 waves of 40.
+
+| Local Docker Desktop, 2026-12-13 | Launch | Output | Cleanup complete |
+| --- | --- | --- | --- |
+| 2 | 1.72 / 1.83 | 12.25 / 13.91 | 14.56 / 16.17 |
+| 8 | 20.15 / 89.61 | 29.83 / 98.12 | 32.13 / 99.95 |
+| 40 | 220.86 / 492.28 | 285.97 / 501.46 | 288.22 / 503.37 |
+| 1,000 | 220.89 / 473.48 | 262.18 / 485.17 | 269.23 / 486.95 |
+
+Container `fdef4b2dfb68` started and ended with 7 supervisor FDs, 1 PID,
+zero temporary entries and no OOM kills. Cgroup memory rose from 19,193,856
+to 23,642,112 bytes. Further runs are needed to establish steady state.
+The host used Docker Desktop on WSL2 with a read-only cgroup v2 mount.
+Dedicated Linux isolation, cross-task checks, real course dependencies,
+browser latency, production rollout and comparison with gVisor remain unverified.

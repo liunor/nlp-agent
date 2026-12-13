@@ -14,12 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from server.infrastructure.mysql.models import SandboxClassroomQueueModel, SandboxClassroomTaskModel as Task
 
-from .classroom_tasks import _utc_now
-from .runner_contracts import ResidentRunner, RunnerAttempt, RunnerEvent, RunnerResult
+from .classroom_tasks import _utc_now, decode_inputs
+from .runner_contracts import ResidentRunner, RunnerAttempt, RunnerEvent, RunnerFile, RunnerResult
 from .classroom_worker_services import authorize_classroom_task, publish_classroom_result
 
 
 ACTIVE_STATES = ("preparing", "running", "collecting", "recovering", "cancelling")
+# CPU in millicores, memory in MiB and maximum process count.
+PROFILES = {"python-base": (500, 256, 32), "python-heavy": (1000, 1024, 64)}
 OUTPUT_LIMIT = 64_000
 EVENT_PAGE_SIZE = 128
 logger = logging.getLogger(__name__)
@@ -39,6 +41,9 @@ class ClassroomWorker:
         authorize: Callable[[AsyncSession, Task], Awaitable[bool]] = authorize_classroom_task,
         publish: Callable[[AsyncSession, Task, RunnerResult], Awaitable[None]] = publish_classroom_result,
         slots: int = 2,
+        profile_version: str = "python-base",
+        budget: tuple[int, int, int] = (1000, 1024, 64),
+        drain: bool = False,
         attempt_seconds: int = 60,
     ) -> None:
         if slots < 1 or attempt_seconds < 1:
@@ -50,8 +55,16 @@ class ClassroomWorker:
         self.workspace_id = workspace_id
         self.authorize = authorize
         self.publish = publish
+        if profile_version not in PROFILES or len(budget) != 3 or any(
+            cost > limit for cost, limit in zip(PROFILES[profile_version], budget, strict=True)
+        ):
+            raise ValueError("Invalid classroom profile or insufficient Runner budget.")
+        self.profile_version = profile_version
+        self.budget = budget
+        self.drain = drain
         self.slots = slots
         self.attempt_seconds = attempt_seconds
+        self.quarantined = False
         self.accepting_tasks = False
         self._poll_lock = asyncio.Lock()
 
@@ -84,13 +97,19 @@ class ClassroomWorker:
             except Exception:
                 self.accepting_tasks = False
                 raise
-            self.accepting_tasks = ready
+            self.accepting_tasks = ready and not self.drain and not self.quarantined
 
     async def _claim_and_list(self, ready: bool) -> list[RunnerAttempt]:
         async with self.session_factory.begin() as db:
             queue = await db.get(SandboxClassroomQueueModel, 1, with_for_update=True)
             if queue is None:
                 raise RuntimeError("Classroom task storage is unavailable.")
+            # A replacement generation cannot attest to cleanup of its predecessor.
+            stale = await db.scalar(select(Task.id).where(
+                Task.runner_id == self.runner_id, Task.runner_epoch != self.runner_epoch,
+                Task.status.in_(ACTIVE_STATES) | Task.result_ack_pending.is_(True),
+            ).limit(1))
+            self.quarantined = stale is not None
             assigned = (
                 await db.scalars(
                     select(Task).where(
@@ -105,12 +124,12 @@ class ClassroomWorker:
             now = _utc_now()
             await db.execute(
                 update(Task).where(Task.status == "queued", Task.wait_until <= now)
-                .values(status="expired", active_owner_id=None, source=None)
+                .values(status="expired", active_owner_id=None, source=None, input_snapshot=None)
             )
-            if not ready or available <= 0:
+            if not ready or self.quarantined or available <= 0:
                 return attempts
 
-            filters = [Task.status == "queued", Task.wait_until > now]
+            filters = [Task.status == "queued", Task.wait_until > now, Task.execution_backend == "resident_runner"]
             if self.workspace_id is not None:
                 filters.append(Task.workspace_id == self.workspace_id)
             waiting = (
@@ -122,7 +141,19 @@ class ClassroomWorker:
                     .with_for_update(skip_locked=True)
                 )
             ).all()
+            remaining = list(self.budget)
+            for active in assigned:
+                if active.status in ACTIVE_STATES:
+                    for i, cost in enumerate(PROFILES[active.profile_version]):
+                        remaining[i] -= cost
             for task in waiting:
+                costs = PROFILES[task.profile_version]
+                # Preserve FIFO so small jobs cannot starve the oldest heavy job.
+                if any(cost > remaining[i] for i, cost in enumerate(costs)):
+                    break
+                for i, cost in enumerate(costs):
+                    remaining[i] -= cost
+                task.claim_epoch += 1
                 task.attempt_id = str(uuid4())
                 task.runner_id = self.runner_id
                 task.runner_epoch = self.runner_epoch
@@ -134,11 +165,12 @@ class ClassroomWorker:
     def _attempt(self, task: Task) -> RunnerAttempt:
         if task.attempt_id is None:
             raise RuntimeError("Classroom task is missing its Runner attempt.")
-        return RunnerAttempt(task.id, task.attempt_id, 1, self.runner_id, self.runner_epoch)
+        return RunnerAttempt(task.id, task.attempt_id, task.claim_epoch, self.runner_id, self.runner_epoch)
 
     async def _task(self, db: AsyncSession, attempt: RunnerAttempt, *, lock: bool = False) -> Task | None:
         query = select(Task).where(
             Task.id == attempt.task_id,
+            Task.claim_epoch == attempt.claim_epoch,
             Task.attempt_id == attempt.attempt_id,
             Task.runner_id == attempt.runner_id,
             Task.runner_epoch == attempt.runner_epoch,
@@ -151,6 +183,7 @@ class ClassroomWorker:
             if task is None:
                 return
             ack_pending = task.result_ack_pending
+            profile = task.profile_version
             state = task.status
             deadline = task.attempt_deadline
             start_requested = task.start_requested
@@ -186,13 +219,14 @@ class ClassroomWorker:
             return
         elif remote is None or remote.state == "reserved":
             reservation = await self.runner.reserve(
-                attempt, profile_version="python-base", expires_at=deadline.replace(tzinfo=UTC)
+                attempt, profile_version=profile, expires_at=deadline.replace(tzinfo=UTC)
             )
-            source = await self._prepare_start(attempt)
-            if source is None:
+            prepared = await self._prepare_start(attempt)
+            if prepared is None:
                 await self.runner.cancel(attempt)
                 return
-            await self.runner.start(reservation, source=source, inputs=())
+            source, inputs = prepared
+            await self.runner.start(reservation, source=source, inputs=inputs)
             return
 
         if remote is None:
@@ -234,12 +268,13 @@ class ClassroomWorker:
                 if not authorized:
                     task.output = None
                 task.source = None
+                task.input_snapshot = None
                 task.active_owner_id = None
                 task.result_ack_pending = True
         if finalized:
             await self._acknowledge(attempt)
 
-    async def _prepare_start(self, attempt: RunnerAttempt) -> str | None:
+    async def _prepare_start(self, attempt: RunnerAttempt) -> tuple[str, tuple[RunnerFile, ...]] | None:
         async with self.session_factory.begin() as db:
             task = await self._task(db, attempt, lock=True)
             if task is None or task.status != "preparing" or task.source is None:
@@ -248,7 +283,7 @@ class ClassroomWorker:
                 task.status = "cancelling"
                 return None
             task.start_requested = True
-            return task.source
+            return task.source, decode_inputs(task.input_snapshot or [])
 
     async def _acknowledge(self, attempt: RunnerAttempt) -> None:
         await self.runner.acknowledge_result(attempt)

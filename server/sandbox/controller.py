@@ -47,6 +47,7 @@ from .service import sandbox_lifecycle_service
 from .inmemory_runtime import InMemoryRuntime
 from .artifact_persistence import persist_runtime_artifacts
 from .classroom_tasks import (
+    ClassroomInputError,
     ClassroomQueueFull,
     ClassroomTaskConflict,
     ClassroomUnavailable,
@@ -69,7 +70,14 @@ class ExecuteBody(BaseModel):
     ticket: str | None = Field(default=None, max_length=2_048)
 
 
+class ClassroomInput(BaseModel):
+    path: str = Field(min_length=1, max_length=128)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    content_b64: str = Field(max_length=1_398_104)
+
+
 class ClassroomTaskBody(BaseModel):
+    inputs: list[ClassroomInput] = Field(default_factory=list, max_length=16)
     source: str = Field(min_length=1, max_length=20_000)
     request_key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
 
@@ -392,12 +400,16 @@ async def create_classroom_task(
                 db,
                 scope,
                 source=body.source,
+                inputs=[item.model_dump() for item in body.inputs],
+                profile_version=getattr(worker, "profile_version", "python-base"),
                 request_key=body.request_key,
                 accepting_tasks=accepting_tasks,
             )
             return _classroom_task_response(task)
     except ClassroomTaskConflict as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except ClassroomInputError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     except ClassroomQueueFull as error:
         raise HTTPException(status_code=429, detail=str(error)) from error
     except ClassroomUnavailable as error:

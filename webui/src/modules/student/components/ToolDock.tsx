@@ -493,6 +493,11 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, userId, workspace
         <button type="button" aria-label="清空代码" title="清空代码" onClick={() => updateSourceAndSelection("", 0)}><Trash2 size={16} /></button>
       </div>
     </header>
+    {classroom.mode === "classroom" && <label>
+      输入文件（最多 16 个，共 1 MiB）
+      <input type="file" multiple disabled={classroom.busy}
+        onChange={(event) => classroom.setFiles(Array.from(event.target.files ?? []))} />
+    </label>}
     <SandboxCodeSave request={saveRequest} workspaceId={workspaceId} filename={filename} onSaved={setFilename}/>
     {useKernel && leaseNotice && <div className="sandbox-lease-notice" role="status"><span>{leaseNotice}</span>{(leaseStatus === "error" || leaseStatus === "released") && <button type="button" onClick={connectSandbox}>{leaseStatus === "released" ? "重新连接" : "重试连接"}</button>}</div>}
     {!useKernel && <div className="sandbox-lease-notice" role="status">

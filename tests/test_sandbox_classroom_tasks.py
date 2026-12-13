@@ -75,7 +75,12 @@ async def test_classroom_task_http_lifecycle():
             assert (await client.get(mode_endpoint)).json() == {"enabled": False, "accepting_tasks": False}
             assert (await client.post(endpoint, json=submission)).status_code == 503
             app.state.classroom_task_worker.workspace_id = claims.workspace_id
+            file = {"path": "sample.csv", "sha256": sha256(b"42").hexdigest(), "content_b64": "NDI="}
+            submission["inputs"] = [file]
+            for invalid in [[dict(file, path="../x")], [dict(file, sha256="0" * 64)], [file, file]]:
+                assert (await client.post(endpoint, json={**submission, "inputs": invalid})).status_code == 422
             created = await client.post(endpoint, json=submission)
+            assert (await client.post(endpoint, json={**submission, "inputs": []})).status_code == 409
             assert created.status_code == 202
             task = created.json()
             assert task["status"] == "queued"
@@ -130,6 +135,10 @@ async def test_classroom_task_http_lifecycle():
                 await worker.poll()
             assert not worker.accepting_tasks
 
+            assert simulator.last_inputs == [file]
+            replacement = ClassroomWorker(factory, runner, runner_id="runner", runner_epoch="boot-2")
+            await replacement.poll()
+            assert replacement.quarantined and not replacement.accepting_tasks
             # A fresh controller recovers the same Runner attempt after the lost response.
             worker = ClassroomWorker(
                 factory, runner, runner_id="runner", runner_epoch="boot-1", authorize=authorize, publish=publish
@@ -179,9 +188,24 @@ async def test_classroom_task_http_lifecycle():
             assert timeout_result["status"] == "timed_out"
             assert timeout_result["cleanup_confirmed"]
             assert len(simulator.acknowledged) == 3
+
+            # Drain stops admission but continues dispatch of accepted work.
+            worker.profile_version = "python-heavy"
+            fifth = await client.post(endpoint, json={**submission, "request_key": "request-5"})
+            assert fifth.status_code == 202
+            worker.drain = True
+            await worker.poll()
+            assert not worker.accepting_tasks
+            async with factory() as db:
+                assigned = await db.get(SandboxClassroomTaskModel, fifth.json()["task_id"])
+                assert assigned.claim_epoch == 1 and assigned.profile_version == "python-heavy"
+            assert (await client.post(endpoint, json={**submission,"request_key":"request-6"})).status_code == 503
+            simulator.finished = True
+            await worker.poll()
+            assert len(simulator.acknowledged) == 4
         async with factory() as db:
             stored = await db.get(SandboxClassroomTaskModel, task["task_id"])
-            assert stored.source is None
+            assert stored.source is None and stored.input_snapshot is None
             assert stored.active_owner_id is None
     finally:
         await runner.close()
