@@ -163,3 +163,13 @@ WebSocket setup diagnostics distinguish the HTTP ticket request/response,
 protocol upgrade and application-ready stages. Failures remain failures and are
 not retried automatically. If upgrade succeeded but ready failed or was cancelled,
 the fixture closes that owned connection before returning or propagating cancellation.
+
+## Classroom Runner Docker smoke test
+
+From the repository root, activate the project environment with test dependencies
+and run `python -m tests.load.classroom_docker` with Docker running in Linux container mode.
+The test uses `python:3.12-slim`, a temporary read-only bind mount and a random
+loopback port. It generates disposable TLS credentials and stops its own container
+on exit. The worker uses in-memory SQLite, mock authorization and publication.
+The HTTPS simulator returns canned output for completion, cancellation and
+artifact checks. It never executes submitted code or verifies production isolation.
