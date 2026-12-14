@@ -91,12 +91,26 @@ function PythonSyntax({ source }: { source: string }) {
   return <>{fragments}</>;
 }
 
+function ClassroomElapsed({ since, busy }: { since: number; busy: boolean }) {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const update = () => setElapsed(Math.max(0, performance.now() - since));
+    update();
+    if (!busy) return;
+    const timer = window.setInterval(update, 250);
+    return () => window.clearInterval(timer);
+  }, [since, busy]);
+  return <span title="从点击运行到收到结果，包含排队时间">
+    {busy ? "已用" : "总耗时"} {elapsed < 1000 && !busy ? `${Math.round(elapsed)} ms` : `${(elapsed / 1000).toFixed(1)} s`}
+  </span>;
+}
+
 function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, userId, workspaceId, onSourceConsumed, executionDisabled = false }: { userId: string | null; workspaceId?:string; onSourceConsumed?:()=>void; onExplainCode: (source: string) => void; sourceRequest?: SandboxSourceRequest | null; executionDisabled?: boolean }) {
   const classroom = useClassroomTask(userId, workspaceId);
   const useKernel = classroom.mode === "kernel" && !classroom.active;
-  const classroomOutput = classroom.task
+  const classroomOutput = classroom.task && (classroom.task.stdout || classroom.task.stderr)
     ? formatSandboxOutput(classroom.task.stdout ?? "", classroom.task.stderr ?? "")
-    : "";
+    : classroom.task?.status === "completed" ? "运行完成，无文本输出。" : "";
   // Keep the local in-memory preview immediately usable; a Docker response
   // without its mandatory ticket replaces this optimistic display with
   // “warming” before any privileged execution is attempted.
@@ -377,6 +391,7 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, userId, workspace
           return;
         }
         if (!useKernel) {
+          if (classroom.busy || !classroom.accepting || !source.trim()) return;
           setClassroomArtifactUrls([]);
           void classroom.run(source);
           return;
@@ -501,7 +516,8 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, userId, workspace
     <SandboxCodeSave request={saveRequest} workspaceId={workspaceId} filename={filename} onSaved={setFilename}/>
     {useKernel && leaseNotice && <div className="sandbox-lease-notice" role="status"><span>{leaseNotice}</span>{(leaseStatus === "error" || leaseStatus === "released") && <button type="button" onClick={connectSandbox}>{leaseStatus === "released" ? "重新连接" : "重试连接"}</button>}</div>}
     {!useKernel && <div className="sandbox-lease-notice" role="status">
-      {classroom.label || (classroom.mode === "checking" ? "正在检查运行模式" : classroom.accepting ? "课堂按次运行" : "课堂运行暂时不可用")}
+      <span>{classroom.label || (classroom.mode === "checking" ? "正在检查运行模式" : classroom.accepting ? "课堂按次运行" : "课堂运行暂时不可用")}</span>
+      {classroom.submitted && classroom.submitted.source !== source && <span>代码已修改，本次运行使用提交时的版本。</span>}
       {classroom.error && <span>{classroom.error}</span>}
       {(classroom.mode === "error" || (classroom.mode === "classroom" && !classroom.accepting)) &&
         <button type="button" onClick={classroom.retryMode}>重试连接</button>}
@@ -534,9 +550,13 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, userId, workspace
     <div className="sandbox-output-resizer" role="separator" aria-label="调整输出面板高度" aria-orientation="horizontal" aria-valuemin={outputBounds.min} aria-valuemax={outputBounds.max} aria-valuenow={Math.min(outputBounds.max, Math.max(outputBounds.min, outputHeight))} tabIndex={0} onPointerDown={beginOutputResize} onKeyDown={resizeOutputWithKeyboard}><i /></div>
     <section className="sandbox-output-panel" style={{ height: outputHeight }} aria-label="运行输出">
       <header>
-        <div><Terminal size={15} /><strong>输出</strong><span>{useKernel ? (running ? "运行中" : result ? "最近一次运行" : "等待运行") : classroom.label}</span></div>
+        <div><Terminal size={15} /><strong>输出</strong>
+          {useKernel ? <span>{running ? "运行中" : result ? "最近一次运行" : "等待运行"}</span>
+            : classroom.submitted ? <ClassroomElapsed key={classroom.submitted.at} since={classroom.submitted.at} busy={classroom.busy} />
+            : <span>{classroom.label}</span>}
+        </div>
         <div className="sandbox-phase-zero-actions">
-          <button type="button" disabled={executionDisabled || (useKernel ? running || releasing || leaseStatus !== "ready" : classroom.mode !== "classroom" || !classroom.accepting || classroom.busy || !source.trim())} onClick={runCode}><Play size={14} />{executionDisabled ? "主对话生成中" : running ? "运行中…" : "运行代码"}</button>
+          <button type="button" disabled={executionDisabled || (useKernel ? running || releasing || leaseStatus !== "ready" : classroom.mode !== "classroom" || !classroom.accepting || classroom.busy || !source.trim())} onClick={runCode}><Play size={14} />{!useKernel && classroom.busy ? classroom.label : executionDisabled ? "主对话生成中" : running ? "运行中…" : "运行代码"}</button>
           {useKernel
             ? <button type="button" className="secondary" disabled={executionDisabled || running || releasing || leaseStatus !== "ready"} onClick={() => setReleaseOpen(true)}><RotateCcw size={14} />{releasing ? "释放中…" : "释放环境"}</button>
             : <button type="button" className="secondary" disabled={!classroom.canCancel} onClick={() => void classroom.cancel()}>取消任务</button>}

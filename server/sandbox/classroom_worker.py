@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import defer
 
 from server.infrastructure.mysql.models import SandboxClassroomQueueModel, SandboxClassroomTaskModel as Task
 
@@ -68,39 +69,100 @@ class ClassroomWorker:
         self.slots = slots
         self.attempt_seconds = attempt_seconds
         self.quarantined = False
-        self.accepting_tasks = False
+        self._ready = False
         self._poll_lock = asyncio.Lock()
+        self._wake = asyncio.Event()
+        self._capacity = asyncio.Semaphore(slots)
+        self._failed: set[RunnerAttempt] = set()
+        self._inflight: dict[RunnerAttempt, asyncio.Task] = {}
+        self._recheck: set[str] = set()
+        self._follow_up: asyncio.TimerHandle | None = None
+        self.on_change: Callable[[str, str, str], None] | None = None
+
+    @property
+    def accepting_tasks(self) -> bool:
+        return self._ready and not (self.drain or self.quarantined or self._failed)
+
+    def wake(self, task_id: str | None = None) -> None:
+        if task_id and any(a.task_id == task_id for a in self._inflight):
+            self._recheck.add(task_id)
+        self._wake.set()
+
+    def _changed(self, owner: str, workspace: str, task_id: str) -> None:
+        if self.on_change is not None:
+            try:
+                self.on_change(owner, workspace, task_id)
+            except Exception:
+                logger.exception("classroom task notification failed")
+
+    def _check_soon(self) -> None:
+        # Coalesce starts from the same batch into one early output check.
+        if self._follow_up is None:
+            def trigger() -> None:
+                self._follow_up = None
+                self.wake()
+            self._follow_up = asyncio.get_running_loop().call_later(0.08, trigger)
 
     async def run(self) -> None:
         try:
             while True:
+                self._wake.clear()
                 try:
-                    await self.poll()
+                    await self.poll(wait=False)
                 except Exception:
                     logger.exception("classroom Runner reconciliation failed")
-                await asyncio.sleep(0.4)
+                try:
+                    async with asyncio.timeout(0.4):
+                        await self._wake.wait()
+                except TimeoutError:
+                    pass
         finally:
-            self.accepting_tasks = False
+            self._ready = False
+            for job in self._inflight.values():
+                job.cancel()
+            await asyncio.gather(*self._inflight.values(), return_exceptions=True)
+            self._inflight.clear()
+            self._recheck.clear()
+            if self._follow_up is not None:
+                self._follow_up.cancel()
+                self._follow_up = None
 
-    async def poll(self) -> None:
+    async def _step(self, attempt: RunnerAttempt) -> Exception | None:
+        try:
+            async with self._capacity, asyncio.timeout(10):
+                await self._reconcile(attempt)
+            self._failed.discard(attempt)
+        except Exception as error:
+            self._failed.add(attempt)
+            logger.exception("classroom attempt reconciliation failed")
+            return error
+        finally:
+            self._inflight.pop(attempt, None)
+            if attempt.task_id in self._recheck:
+                self._recheck.discard(attempt.task_id)
+                self.wake()
+        return None
+
+    async def poll(self, *, wait: bool = True) -> None:
+        """Background passes skip busy attempts. Explicit passes wait for results."""
         async with self._poll_lock:
             try:
                 async with asyncio.timeout(10):
                     ready = await self.runner.ready()
                 pending = await self._claim_and_list(ready)
-                errors = []
-                for attempt in pending:
-                    try:
-                        async with asyncio.timeout(10):
-                            await self._reconcile(attempt)
-                    except Exception as error:
-                        errors.append(error)
+            except Exception:
+                self._ready = False
+                raise
+            self._ready = ready
+            self._failed.intersection_update(pending)
+            for attempt in pending:
+                if attempt not in self._inflight:
+                    self._inflight[attempt] = asyncio.create_task(self._step(attempt))
+            if wait:
+                results = await asyncio.gather(*self._inflight.values())
+                errors = [result for result in results if result is not None]
                 if errors:
                     raise ExceptionGroup("Classroom task reconciliation failed.", errors)
-            except Exception:
-                self.accepting_tasks = False
-                raise
-            self.accepting_tasks = ready and not self.drain and not self.quarantined
 
     async def _claim_and_list(self, ready: bool) -> list[RunnerAttempt]:
         async with self.session_factory.begin() as db:
@@ -113,9 +175,11 @@ class ClassroomWorker:
                 Task.status.in_(ACTIVE_STATES) | Task.result_ack_pending.is_(True),
             ).limit(1))
             self.quarantined = stale is not None
+            # Scheduling needs only identity, state and cost, even for large uploads.
+            schedule = select(Task).options(defer(Task.source), defer(Task.input_snapshot), defer(Task.output))
             assigned = (
                 await db.scalars(
-                    select(Task).where(
+                    schedule.where(
                         Task.runner_id == self.runner_id,
                         Task.runner_epoch == self.runner_epoch,
                         Task.status.in_(ACTIVE_STATES) | Task.result_ack_pending.is_(True),
@@ -137,8 +201,7 @@ class ClassroomWorker:
                 filters.append(Task.workspace_id == self.workspace_id)
             waiting = (
                 await db.scalars(
-                    select(Task)
-                    .where(*filters)
+                    schedule.where(*filters)
                     .order_by(Task.created_at, Task.id)
                     .limit(available)
                     .with_for_update(skip_locked=True)
@@ -163,14 +226,19 @@ class ClassroomWorker:
                 task.attempt_deadline = now + timedelta(seconds=self.attempt_seconds)
                 task.status = "preparing"
                 attempts.append(self._attempt(task))
-            return attempts
+            claimed = [(task.owner_user_id, task.workspace_id, task.id) for task in waiting if task.status == "preparing"]
+        for change in claimed:
+            self._changed(*change)
+        return attempts
 
     def _attempt(self, task: Task) -> RunnerAttempt:
         if task.attempt_id is None:
             raise RuntimeError("Classroom task is missing its Runner attempt.")
         return RunnerAttempt(task.id, task.attempt_id, task.claim_epoch, self.runner_id, self.runner_epoch)
 
-    async def _task(self, db: AsyncSession, attempt: RunnerAttempt, *, lock: bool = False) -> Task | None:
+    async def _task(
+        self, db: AsyncSession, attempt: RunnerAttempt, *, lock: bool = False, include_inputs: bool = False
+    ) -> Task | None:
         query = select(Task).where(
             Task.id == attempt.task_id,
             Task.claim_epoch == attempt.claim_epoch,
@@ -178,6 +246,8 @@ class ClassroomWorker:
             Task.runner_id == attempt.runner_id,
             Task.runner_epoch == attempt.runner_epoch,
         )
+        if not include_inputs:
+            query = query.options(defer(Task.source), defer(Task.input_snapshot))
         return await db.scalar(query.with_for_update() if lock else query)
 
     async def _reconcile(self, attempt: RunnerAttempt) -> None:
@@ -186,6 +256,7 @@ class ClassroomWorker:
             if task is None:
                 return
             ack_pending = task.result_ack_pending
+            owner, workspace = task.owner_user_id, task.workspace_id
             profile = task.profile_version
             state = task.status
             deadline = task.attempt_deadline
@@ -220,8 +291,11 @@ class ClassroomWorker:
             # the original Runner confirms cleanup or the deadline is reached.
             async with self.session_factory.begin() as db:
                 task = await self._task(db, attempt, lock=True)
-                if task is not None and task.status in ACTIVE_STATES and task.status != "cancelling":
+                changed = task is not None and task.status in ACTIVE_STATES and task.status not in {"cancelling", "recovering"}
+                if changed:
                     task.status = "recovering"
+            if changed:
+                self._changed(owner, workspace, attempt.task_id)
             return
         elif remote is None or remote.state == "reserved":
             reservation = await self.runner.reserve(
@@ -230,9 +304,11 @@ class ClassroomWorker:
             prepared = await self._prepare_start(attempt)
             if prepared is None:
                 await self.runner.cancel(attempt)
+                self._check_soon()
                 return
             source, inputs = prepared
             await self.runner.start(reservation, source=source, inputs=inputs)
+            self._check_soon()
             return
 
         if remote is None:
@@ -277,12 +353,18 @@ class ClassroomWorker:
                 task.input_snapshot = None
                 task.active_owner_id = None
                 task.result_ack_pending = True
+            changed = task.status != state or (task.output or {}).get("sequence", 0) != cursor
+        if changed:
+            self._changed(owner, workspace, attempt.task_id)
         if finalized:
+            self.wake()
             await self._acknowledge(attempt)
+        elif changed and (state == "preparing" or len(events) == EVENT_PAGE_SIZE):
+            self._check_soon()
 
     async def _prepare_start(self, attempt: RunnerAttempt) -> tuple[str, tuple[RunnerFile, ...]] | None:
         async with self.session_factory.begin() as db:
-            task = await self._task(db, attempt, lock=True)
+            task = await self._task(db, attempt, lock=True, include_inputs=True)
             if task is None or task.status != "preparing" or task.source is None:
                 return None
             if task.wait_until <= _utc_now() or not await self.authorize(db, task):

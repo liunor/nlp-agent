@@ -22,6 +22,7 @@ from .runner_supervisor import RunnerSupervisor
 logger = logging.getLogger(__name__)
 OPERATIONS = {"health", "reserve", "renew", "start", "status", "cancel", "events", "result", "acknowledge-result"}
 MAX_BODY = 2_000_000
+MAX_REQUESTS_PER_CONNECTION = 100
 
 
 def _text(value, maximum=128):
@@ -67,7 +68,7 @@ def validate_request(operation, body):
 
 
 class RunnerHTTPService:
-    """One bounded HTTP/1.1 request per TLS connection. No request data is logged."""
+    """Bounded sequential HTTP/1.1 requests over TLS. No request data is logged."""
 
     def __init__(self, supervisor, token):
         if not _text(token, 2048) or len(token) < 32:
@@ -80,55 +81,66 @@ class RunnerHTTPService:
     async def respond(self, reader):
         header = await reader.readuntil(b"\r\n\r\n")
         if len(header) > 8192:
-            return 431, None
+            return 431, None, False
         lines = header[:-4].split(b"\r\n")
         method, path, version = lines[0].split(b" ")
         if version != b"HTTP/1.1":
-            return 400, None
+            return 400, None, False
         fields = {}
         for line in lines[1:]:
             key, value = line.split(b":", 1)
             key = key.lower()
             if key in fields or not key or key.strip() != key:
-                return 400, None
+                return 400, None, False
             fields[key] = value.strip()
         if not secrets.compare_digest(fields.get(b"authorization", b""), self.authorization):
-            return 401, None
+            return 401, None, False
         if b"transfer-encoding" in fields or b"content-encoding" in fields or b"expect" in fields:
-            return 400, None
+            return 400, None, False
         operation = path.decode("ascii").removeprefix("/v1/runner/")
         if method != b"POST" or not path.startswith(b"/v1/runner/") or operation not in OPERATIONS:
-            return 404, None
+            return 404, None, False
         length = fields.get(b"content-length", b"")
         if not length.isdigit() or not 0 < int(length) <= MAX_BODY:
-            return 413, None
+            return 413, None, False
         body = json.loads(await reader.readexactly(int(length)))
         validate_request(operation, body)
-        return await self.supervisor.handle(operation, body)
+        code, value = await self.supervisor.handle(operation, body)
+        # A missing attempt is normal before reserve. Only reuse fully read frames.
+        keep = fields.get(b"connection", b"").lower() in {b"", b"keep-alive"}
+        return code, value, keep and code in {200, 204, 404}
 
     async def handler(self, reader, writer):
         current = asyncio.current_task()
         self.connections.add(current)
         self.active += 1
         try:
-            async with asyncio.timeout(10):
-                try:
-                    code, value = (503, None) if self.active > 32 else await self.respond(reader)
-                except (ValueError, KeyError, TypeError, OverflowError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
-                    code, value = 400, None
-                except Exception:
-                    self.supervisor.quarantined = True
-                    logger.error("Runner request failed, admission closed")
-                    code, value = 503, None
-                data = json.dumps(value, ensure_ascii=True).encode("ascii") if value is not None else b""
-                if len(data) > MAX_BODY:
-                    self.supervisor.quarantined = True
-                    code, data = 503, b""
-                writer.write(
-                    f"HTTP/1.1 {code} Response\r\nContent-Type: application/json\r\n"
-                    f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode("ascii") + data
-                )
-                await writer.drain()
+            for index in range(MAX_REQUESTS_PER_CONNECTION):
+                async with asyncio.timeout(10):
+                    try:
+                        code, value, keep = (503, None, False) if self.active > 32 else await self.respond(reader)
+                    except (asyncio.IncompleteReadError, ConnectionError):
+                        return
+                    except (ValueError, KeyError, TypeError, OverflowError, asyncio.LimitOverrunError):
+                        code, value, keep = 400, None, False
+                    except Exception:
+                        self.supervisor.quarantined = True
+                        logger.error("Runner request failed, admission closed")
+                        code, value, keep = 503, None, False
+                    data = json.dumps(value, ensure_ascii=True).encode("ascii") if value is not None else b""
+                    if len(data) > MAX_BODY:
+                        self.supervisor.quarantined = True
+                        code, data, keep = 503, b"", False
+                    keep = keep and index + 1 < MAX_REQUESTS_PER_CONNECTION
+                    connection = "keep-alive" if keep else "close"
+                    length = "" if code == 204 else f"Content-Length: {len(data)}\r\n"
+                    writer.write(
+                        f"HTTP/1.1 {code} Response\r\nContent-Type: application/json\r\n"
+                        f"{length}Connection: {connection}\r\n\r\n".encode("ascii") + data
+                    )
+                    await writer.drain()
+                    if not keep:
+                        return
         except (OSError, TimeoutError):
             pass
         finally:
@@ -211,12 +223,12 @@ async def serve(settings):
                 await sweeper
         finally:
             server.close()
-            await server.wait_closed()
             supervisor.quarantined = True
             connections = list(service.connections)
             for task in (sweeper, stopped, *connections):
                 task.cancel()
             await asyncio.gather(sweeper, stopped, *connections, return_exceptions=True)
+            await server.wait_closed()
             await supervisor.close()
 
 

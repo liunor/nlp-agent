@@ -727,6 +727,17 @@ def create_app(
                 budget=(settings.NLP_AGENT_CLASSROOM_CPU_MILLI, settings.NLP_AGENT_CLASSROOM_MEMORY_MIB,
                         settings.NLP_AGENT_CLASSROOM_PIDS),
             )
+        classroom_notifications: set[asyncio.Task] = set()
+
+        def notify_classroom_task(owner: str, workspace: str, task_id: str) -> None:
+            # Only send a refresh hint. The authenticated GET still owns all output.
+            event = control_event("classroom.task.updated", payload={"task_id": task_id})
+            notification = asyncio.create_task(hub.broadcast(event, user_id=owner, workspace_id=workspace))
+            classroom_notifications.add(notification)
+            notification.add_done_callback(classroom_notifications.discard)
+
+        if classroom_worker is not None:
+            classroom_worker.on_change = notify_classroom_task
         app.state.classroom_task_worker = classroom_worker
         classroom_reconciler = (
             asyncio.create_task(classroom_worker.run(), name="classroom-task-reconciler")
@@ -738,6 +749,9 @@ def create_app(
             if classroom_reconciler is not None:
                 classroom_reconciler.cancel()
                 await asyncio.gather(classroom_reconciler, return_exceptions=True)
+            for notification in classroom_notifications:
+                notification.cancel()
+            await asyncio.gather(*classroom_notifications, return_exceptions=True)
             if classroom_runner is not None:
                 await classroom_runner.close()
             if summary_sweeper is not None:
@@ -3204,6 +3218,7 @@ def create_app(
                 "session.updated",
                 "session.deleted",
                 "settings.updated",
+                "classroom.task.updated",
                 "usage.snapshot",
                 "stream.gap",
                 "pong",

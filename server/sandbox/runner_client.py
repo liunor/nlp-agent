@@ -102,13 +102,11 @@ class HttpResidentRunner:
                 raise ValueError("Attempt belongs to a different Runner generation.")
             identity = asdict(attempt)
         async with self._client.stream("POST", f"/v1/runner/{operation}", json={**identity, **parameters}) as response:
-            if allow_missing and response.status_code == 404:
-                return None
-            response.raise_for_status()
-            if not has_body:
-                if response.status_code != 204:
+            missing = allow_missing and response.status_code == 404
+            if not missing:
+                response.raise_for_status()
+                if not has_body and response.status_code != 204:
                     raise ValueError("Runner command must return HTTP 204.")
-                return None
             if response.headers.get("Content-Encoding", "identity").lower() != "identity":
                 raise ValueError("Runner responses must use identity encoding.")
             body = bytearray()
@@ -116,7 +114,8 @@ class HttpResidentRunner:
                 if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
                     raise ValueError("Runner response exceeds the permitted size.")
                 body.extend(chunk)
-            return bytes(body)
+            # Drain even empty 204/404 frames so httpx can return the TLS socket to its pool.
+            return bytes(body) if has_body and not missing else None
 
     async def ready(self) -> bool:
         health = _Health.model_validate_json(await self._request("health") or b"")

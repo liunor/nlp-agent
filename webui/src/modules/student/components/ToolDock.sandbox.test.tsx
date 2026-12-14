@@ -66,15 +66,16 @@ it("submits, restores and cancels a classroom task without acquiring a Kernel", 
   const task = { task_id: "classroom-task", status: "queued", created_at: "2026-12-11", wait_until: "2026-12-11" };
   mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });
   mocks.submit.mockResolvedValue(task);
-  mocks.task.mockResolvedValue(task);
+  mocks.task.mockImplementationOnce(() => new Promise(() => {})).mockResolvedValue(task);
   mocks.cancel.mockResolvedValue({ ...task, status: "cancelled" });
   const panel = showSandbox("student");
   await act(async () => {});
   fireEvent.click(screen.getByRole("button", { name: "运行代码" }));
   await act(async () => {});
   expect(mocks.submit).toHaveBeenCalledWith(expect.any(String), expect.any(String));
-  expect(mocks.task).toHaveBeenCalledWith("classroom-task");
+  expect(mocks.task).toHaveBeenCalledWith("classroom-task", expect.any(AbortSignal));
   panel.unmount();
+  expect(mocks.task.mock.calls[0][1].aborted).toBe(true);
   showSandbox("student");
   await act(async () => {});
   expect(mocks.task).toHaveBeenCalledTimes(2);
@@ -102,10 +103,40 @@ it("ignores a late cancellation response after a new classroom task starts", asy
   fireEvent.click(screen.getByRole("button", { name: "取消任务" }));
   await act(async () => { await vi.advanceTimersByTimeAsync(400); });
   await act(async () => { fireEvent.click(run); });
-  expect(mocks.task).toHaveBeenLastCalledWith("second");
+  expect(mocks.task).toHaveBeenLastCalledWith("second", expect.any(AbortSignal));
   await act(async () => { finishCancel(); });
   expect(run).toBeDisabled();
   expect(screen.getByRole("button", { name: "取消任务" })).toBeEnabled();
+});
+
+it("coalesces classroom notifications and clears the previous result on resubmit", async () => {
+  const task = { task_id: "current", status: "queued" };
+  let release!: () => void;
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });
+  mocks.submit.mockResolvedValueOnce(task).mockImplementation(() => new Promise(() => {}));
+  mocks.task.mockResolvedValueOnce(task).mockImplementationOnce(() => new Promise((resolve) => {
+    release = () => resolve({ ...task, status: "running" });
+  })).mockResolvedValue({ ...task, status: "completed", stdout: "第一轮输出" });
+  showSandbox("student");
+  await act(async () => {});
+  const run = screen.getByRole("button", { name: "运行代码" });
+  await act(async () => { fireEvent.click(run); });
+  expect(screen.queryByText("运行完成。")).toBeNull();
+  const notify = (detail: string) => window.dispatchEvent(new CustomEvent("classroom.task.updated", { detail }));
+  notify("another");
+  expect(mocks.task).toHaveBeenCalledTimes(1);
+  notify("current");
+  notify("current");
+  notify("current");
+  expect(mocks.task).toHaveBeenCalledTimes(2);
+  await act(async () => { release(); });
+  expect(mocks.task).toHaveBeenCalledTimes(3);
+  expect(screen.getByText("第一轮输出")).toBeVisible();
+  await act(async () => { fireEvent.click(run); });
+  expect(run).toHaveTextContent("正在提交");
+  expect(screen.queryByText("第一轮输出")).toBeNull();
+  fireEvent.change(screen.getByLabelText("沙箱代码"), { target: { value: "print(99)" } });
+  expect(screen.getByText(/本次运行使用提交时的版本/)).toBeVisible();
 });
 
 it("keeps the classroom mode when the worker temporarily stops accepting tasks", async () => {

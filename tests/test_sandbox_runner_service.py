@@ -67,6 +67,20 @@ async def endpoint(tmp_path, execute):
 
 
 @pytest.mark.asyncio
+async def test_runner_reuses_tls_and_authenticates_each_request(tmp_path):
+    async with endpoint(tmp_path, None) as (port, context, _):
+        async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{port}", verify=context, trust_env=False) as client:
+            headers = {"Authorization": f"Bearer {TOKEN}"}
+            first = await client.post("/v1/runner/health", headers=headers, json=IDENTITY)
+            second = await client.post("/v1/runner/health", headers=headers, json=IDENTITY)
+            refused = await client.post("/v1/runner/health", json=IDENTITY)
+            assert first.status_code == second.status_code == 200
+            assert first.extensions["network_stream"] is second.extensions["network_stream"]
+            assert second.extensions["network_stream"] is refused.extensions["network_stream"]
+            assert refused.status_code == 401 and refused.headers["connection"] == "close"
+
+
+@pytest.mark.asyncio
 async def test_https_protocol_uses_real_client_and_durable_results(tmp_path):
     calls = []
     async def execute(request, emit, stop):

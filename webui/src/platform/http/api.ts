@@ -499,7 +499,8 @@ export const api = {
     request<ClassroomTask>("/sandbox/tasks", {
       method: "POST", body: JSON.stringify({ source, request_key: requestKey, inputs }),
     }),
-  getClassroomTask: (taskId: string) => request<ClassroomTask>(`/sandbox/tasks/${encodeURIComponent(taskId)}`),
+  getClassroomTask: (taskId: string, signal?: AbortSignal) =>
+    request<ClassroomTask>(`/sandbox/tasks/${encodeURIComponent(taskId)}`, { signal }),
   cancelClassroomTask: (taskId: string) =>
     request<ClassroomTask>(`/sandbox/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }),
   ensureSandboxLease: () => request<{

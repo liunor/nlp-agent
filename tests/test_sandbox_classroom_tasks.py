@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from types import SimpleNamespace
@@ -18,10 +19,40 @@ from server.sandbox.classroom_worker import ClassroomWorker
 from server.sandbox.classroom_worker_services import publish_classroom_result
 from server.sandbox.controller import router
 from server.sandbox.runner_client import HttpResidentRunner
-from server.sandbox.runner_contracts import RunnerAttemptStatus, RunnerEvent, RunnerFile, RunnerResult
+from server.sandbox.runner_contracts import RunnerAttempt, RunnerAttemptStatus, RunnerEvent, RunnerFile, RunnerResult
 from tests.load.fake_classroom_runner import FakeClassroomRunner
 from server.sandbox.service import sandbox_lifecycle_service
 from server.web.database_auth import DatabaseSessionClaims
+
+
+@pytest.mark.asyncio
+async def test_worker_wake_updates_other_slot_while_one_attempt_is_busy():
+    worker = ClassroomWorker(MagicMock(), AsyncMock(), runner_id="runner", runner_epoch="boot")
+    slow, fast = [RunnerAttempt(key, key, 1, "runner", "boot") for key in ("slow", "fast")]
+    worker._claim_and_list = AsyncMock(return_value=[slow, fast])
+    started, updated = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def reconcile(attempt):
+        calls.append(attempt)
+        if attempt == slow:
+            await asyncio.Event().wait()
+        elif calls.count(fast) == 1:
+            started.set()
+        else:
+            updated.set()
+
+    worker._reconcile = reconcile
+    loop = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        worker.wake()
+        await asyncio.wait_for(updated.wait(), 0.3)
+        assert calls.count(slow) == 1
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+    assert not worker._inflight and not worker.accepting_tasks
 
 
 @pytest.mark.asyncio
@@ -156,7 +187,8 @@ async def test_classroom_task_http_lifecycle():
             assert (await client.get(mode_endpoint)).json() == {"enabled": False, "accepting_tasks": False}
             assert (await client.post(endpoint, json=submission)).status_code == 503
 
-            app.state.classroom_task_worker = SimpleNamespace(accepting_tasks=True)
+            wake = MagicMock()
+            app.state.classroom_task_worker = SimpleNamespace(accepting_tasks=True, wake=wake)
             assert (await client.get(mode_endpoint)).json() == {"enabled": True, "accepting_tasks": True}
             app.state.classroom_task_worker.workspace_id = "different-classroom"
             assert (await client.get(mode_endpoint)).json() == {"enabled": False, "accepting_tasks": False}
@@ -167,6 +199,7 @@ async def test_classroom_task_http_lifecycle():
             for invalid in [[dict(file, path="../x")], [dict(file, sha256="0" * 64)], [file, file]]:
                 assert (await client.post(endpoint, json={**submission, "inputs": invalid})).status_code == 422
             created = await client.post(endpoint, json=submission)
+            wake.assert_called_once_with()
             assert (await client.post(endpoint, json={**submission, "inputs": []})).status_code == 409
             assert created.status_code == 202
             task = created.json()
@@ -189,6 +222,7 @@ async def test_classroom_task_http_lifecycle():
             assert (await client.post(f"{task_url}/cancel")).status_code == 404
             claims = owner_claims
             cancelled = await client.post(f"{task_url}/cancel")
+            wake.assert_called_with(task["task_id"])
             assert cancelled.status_code == 200
             assert cancelled.json()["status"] == "cancelled"
             assert (await client.post(f"{task_url}/cancel")).json() == cancelled.json()
@@ -230,13 +264,19 @@ async def test_classroom_task_http_lifecycle():
             worker = ClassroomWorker(
                 factory, runner, runner_id="runner", runner_epoch="boot-1", authorize=authorize, publish=publish
             )
+            changed = MagicMock()
+            worker.on_change = changed
             app.state.classroom_task_worker = worker
             await worker.poll()
             assert (await client.get(second_url)).json()["status"] == "running"
+            changed.assert_called_once_with(claims.user_id, claims.workspace_id, second.json()["task_id"])
+            await worker.poll()
+            assert changed.call_count == 1
             simulator.finished = True
             with pytest.raises(ExceptionGroup, match="Classroom task reconciliation failed"):
                 await worker.poll()
             finished = (await client.get(second_url)).json()
+            assert changed.call_count == 2
             assert finished["status"] == "completed"
             assert finished["stdout"] == "课堂"
             assert finished["artifact_ids"] == ["example-artifact"]

@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from server.infrastructure.mysql.models import SandboxClassroomQueueModel, SandboxClassroomTaskModel
 
@@ -116,7 +117,10 @@ async def submit_classroom_task(
 async def get_classroom_task(
     db: AsyncSession, scope: SandboxScope, task_id: str
 ) -> SandboxClassroomTaskModel | None:
-    return await db.scalar(_owned_tasks(scope).where(SandboxClassroomTaskModel.id == task_id))
+    task = SandboxClassroomTaskModel
+    return await db.scalar(
+        _owned_tasks(scope).where(task.id == task_id).options(defer(task.source), defer(task.input_snapshot))
+    )
 
 
 async def cancel_classroom_task(

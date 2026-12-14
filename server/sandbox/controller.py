@@ -405,7 +405,11 @@ async def create_classroom_task(
                 request_key=body.request_key,
                 accepting_tasks=accepting_tasks,
             )
-            return _classroom_task_response(task)
+            response = _classroom_task_response(task)
+        # Only wake the local Worker once the queued row is visible to it.
+        if response.status == "queued" and (wake := getattr(worker, "wake", None)):
+            wake()
+        return response
     except ClassroomTaskConflict as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ClassroomInputError as error:
@@ -434,7 +438,11 @@ async def request_classroom_task_cancellation(
 ) -> ClassroomTaskResponse:
     scope = SandboxScope.from_authenticated_request(principal, claims)
     async with _sandbox_session_factory(request).begin() as db:
-        return _classroom_task_response(await cancel_classroom_task(db, scope, str(task_id)))
+        response = _classroom_task_response(await cancel_classroom_task(db, scope, str(task_id)))
+    worker = _classroom_worker_for_scope(request, scope)
+    if wake := getattr(worker, "wake", None):
+        wake(response.task_id)
+    return response
 
 
 @router.post("/execute")

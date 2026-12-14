@@ -72,6 +72,19 @@ the sandbox authorization, execution audit, and artifact services. Apply the
 classroom task migration and configure the existing artifact store before
 enabling a deployment that publishes artifacts.
 
+Submission and cancellation wake the local Worker after commit. Reconciliation
+runs concurrently up to the configured slot count, with one in-flight operation
+per attempt in that Worker. Starts trigger an early check after 80 ms. A final
+result commit wakes the queue for the next task. The Worker keeps a 400 ms
+fallback interval.
+
+The local WebSocket hub sends `classroom.task.updated` with only `task_id` to
+the owner in the authorized workspace. The student panel refreshes through
+the same authenticated GET on changes and reconnect, coalesces overlapping
+refreshes and retains the 400 ms poll with error backoff. Other Web replicas
+and disconnected sockets rely on polling. The elapsed time shown for a new
+submission includes upload, queueing and delivery to the current page.
+
 For the HTTPS Runner connection, set the following variables on the Web
 service. Mount the token file only in that service.
 
@@ -248,8 +261,10 @@ that its HTTPS client trusts. Open only the execution-node connection required
 by Web. The configuration has no student-supplied executable, mount or policy.
 
 The service validates protocol fields, duplicate HTTP headers, identity, token,
-input snapshots and request size before dispatch. It caps active request
-handlers at 32, times requests out and closes each connection after one response.
+input snapshots and request size before dispatch. It caps connections at 32
+and authenticates each request independently. Web reuses HTTP/1.1 connections
+for up to 100 sequential requests, with a 10 second deadline per request
+including idle time. Invalid frames and explicit close requests end the connection.
 A process lock prevents two services from opening the same SQLite journal.
 Graceful shutdown stops admission, signals active attempts and waits for cleanup.
 An interrupted running journal entry blocks admission after restart.
