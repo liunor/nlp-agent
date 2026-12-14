@@ -177,13 +177,15 @@ async def benchmark():
                 marks.append((kind, round((monotonic() - start) * 1000, 2), data))
 
             code, files = await execute({"source": LIGHT}, record, asyncio.Event())
+            stdout = b"".join(b64decode(data) for kind, _, data in marks if kind == "stdout")
             assert (
                 code == 0
                 and not files
                 and marks[0][0] == "started"
-                and b64decode(marks[1][2]) == b"499500\n"
-            )
-            return marks[0][1], marks[1][1], round((monotonic() - start) * 1000, 2)
+                and stdout == b"499500\n"
+            ), f"Fixed fixture failed: exit={code}, events={marks}"
+            output_at = next(at for kind, at, _ in marks if kind == "stdout")
+            return marks[0][1], output_at, round((monotonic() - start) * 1000, 2)
 
     for width, repeats in [(2, 1), (8, 1), (40, 1), (40, 25)]:
         rows = []

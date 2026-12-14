@@ -15,12 +15,14 @@ from alembic.script import ScriptDirectory
 
 from core.rbac import Permission
 from server.infrastructure.mysql.models import AuthCodeModel
+from server.infrastructure.mysql.table_comments import TABLE_COMMENTS
 from server.rbac.catalog import permission_id, permission_row, role_id
 
 def test_migration_graph_has_one_deployable_head_after_t07_additions() -> None:
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
 
-    assert scripts.get_heads() == ["20261213_classroom_inputs"]
+    assert scripts.get_heads() == ["20261214_classroom_comments"]
+    assert scripts.get_revision("20261214_classroom_comments").down_revision == "20261213_classroom_inputs"
     assert scripts.get_revision("20261211_classroom_task_queue").down_revision == "20261125_file_workflow"
     assert scripts.get_revision("20261125_file_workflow").down_revision == "20261119_classroom_workspace"
     assert scripts.get_revision("20261118_add_file_distributions").down_revision == "20261117_release_note_reads"
@@ -604,6 +606,13 @@ def test_guest_agent_permission_migration_emits_offline_seed_sql() -> None:
     assert "INSERT INTO nlp_role_permissions" not in sql
     assert "INSERT INTO nlp_role_permission_scopes" not in sql
     assert "INSERT INTO nlp_rbac_guest_agent_perm_backups" in sql
+
+
+def test_classroom_comment_migration_matches_active_models():
+    output = StringIO()
+    command.upgrade(Config("alembic.ini", output_buffer=output), "20261213_classroom_inputs:20261214_classroom_comments", sql=True)
+    for table in ("nlp_sandbox_classroom_queue", "nlp_sandbox_classroom_tasks"):
+        assert f"ALTER TABLE {table} COMMENT '{TABLE_COMMENTS[table]}'" in output.getvalue()
 
 
 def test_multiple_classrooms_keep_workspace_foreign_key_index():

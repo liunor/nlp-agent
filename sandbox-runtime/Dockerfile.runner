@@ -1,0 +1,44 @@
+FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b AS base
+
+FROM base AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    autoconf bison flex gcc g++ git libprotobuf-dev libnl-route-3-dev \
+    libtool make pkg-config protobuf-compiler
+WORKDIR /build
+ADD --checksum=sha256:c1e2dc57ff16254d7145935bee4a9148eb47a6b7da1b9e75336cec891be7ab10 https://codeload.github.com/google/nsjail/tar.gz/f78475530b46d0186111a9096b30725f816b55fe /tmp/nsjail.tar.gz
+ADD --checksum=sha256:b9a99b91af7abc84664803709072ee7f6a787dd3f39686484503154d93ef8f33 https://codeload.github.com/google/kafel/tar.gz/76d0f41bf3eb5c4008713d64b9767b461a9129a3 /tmp/kafel.tar.gz
+RUN tar -xzf /tmp/nsjail.tar.gz --strip-components=1 \
+    && tar -xzf /tmp/kafel.tar.gz --strip-components=1 -C kafel \
+    && make -j2 && strip nsjail
+
+FROM build AS checked
+COPY sandbox-runtime/check_policy.c sandbox-runtime/python-base.policy ./
+RUN gcc -O2 -Wall -Ikafel/include check_policy.c kafel/libkafel.a -o /tmp/check-policy
+COPY server/sandbox/runner_cgroup.py server/sandbox/runner_contracts.py server/sandbox/runner_nsjail.py server/sandbox/runner_supervisor.py server/sandbox/runner_service.py ./server/sandbox/
+COPY sandbox-runtime/verify_runner.py ./
+USER 10001:10001
+RUN /tmp/check-policy < python-base.policy \
+    && python -B verify_runner.py --config-only > /tmp/fixture.cfg \
+    && protoc --encode=nsjail.NsJailConfig config.proto < /tmp/fixture.cfg > /dev/null
+
+FROM base AS runtime
+COPY sandbox-runtime/build_rootfs.py /build_rootfs.py
+RUN python -I -B /build_rootfs.py
+
+FROM scratch AS classroom-rootfs
+COPY --from=runtime /rootfs/ /
+USER 1000:1000
+WORKDIR /workspace
+CMD ["/usr/bin/python3", "-I", "-B", "-c", "import csv, pathlib, runpy; print('rootfs ready')"]
+
+FROM base AS runner
+RUN apt-get update && apt-get install -y --no-install-recommends libprotobuf32t64 libnl-route-3-200 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/nova
+COPY --from=checked /build/nsjail ./nsjail
+COPY --from=runtime /rootfs/ ./rootfs/
+COPY sandbox-runtime/python-base.policy ./python.policy
+COPY server/sandbox/runner_cgroup.py server/sandbox/runner_contracts.py server/sandbox/runner_nsjail.py server/sandbox/runner_supervisor.py server/sandbox/runner_service.py ./server/sandbox/
+COPY sandbox-runtime/verify_runner.py ./
+USER 10001:10001
+CMD ["python", "-B", "verify_runner.py"]

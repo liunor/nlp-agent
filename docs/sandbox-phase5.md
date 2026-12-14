@@ -130,6 +130,171 @@ generation for reconciliation where possible. If cleanup cannot be confirmed,
 keep admission closed and investigate on the execution node. Never clear an
 assignment based solely on a lost connection.
 
+### Linux task resource checks
+
+`server/sandbox/runner_cgroup.py` provides the task cgroup lifecycle used by
+the experimental `NsJailExecutor` in `server/sandbox/runner_nsjail.py`.
+Neither the local fixture nor the Web service enables this adapter.
+The Runner must live outside the delegated task subtree. The operator supplies
+an empty, writable directory below `/sys/fs/cgroup` with CPU, memory and PID
+controllers enabled for children. Do not give student processes access to
+this directory. The component does not enable controllers or modify parent limits.
+
+On a dedicated Linux test node, set `NOVA_TEST_CGROUP_ROOT` to that directory
+for the test process and run
+`python -m pytest -q -rs tests/test_sandbox_runner_cgroup.py`.
+The Linux test places two trusted fixtures in separate groups, forks a child
+in each and checks that draining one leaves the other running. A skip means
+the kernel behavior is unverified. The other tests exercise control file
+handling only.
+
+The trusted helper waits for confirmed cgroup placement before executing
+NsJail. The adapter drains the group before collecting flat regular files
+and records memory peak and OOM events. Cleanup exceptions propagate to
+the supervisor and block admission.
+CPU quota limits processing rate, not total CPU time. The task group alone
+does not isolate files, network, processes or system calls.
+
+### Experimental NsJail acceptance test
+
+The adapter targets the [NsJail 3.6 configuration schema](https://github.com/google/nsjail/blob/3.6/config.proto).
+Schema review alone does not establish runtime compatibility. Use only a
+dedicated test node. Do not grant extra privileges to Web or Docker Desktop.
+The base profile requires operator-provisioned assets outside the repository:
+
+- Set `NOVA_TEST_NSJAIL_DIR` to a trusted directory containing a reviewed
+  root-owned `nsjail` executable, a nonempty reviewed `python.policy` seccomp
+  allowlist and a separate read-only `rootfs` with Python at `/usr/bin/python3`.
+  Include empty mount targets for `/workspace/main.py`, `/workspace/inputs`,
+  `/workspace/artifacts`, `/tmp` and `/dev/shm`. Exclude host mounts, credentials,
+  platform code and device nodes. Keep all control paths outside the rootfs.
+- Provision `slot` under that directory as an empty private tmpfs owned by the
+  launcher, at most 64 MiB and 4096 inodes. Set `NOVA_TEST_NSJAIL_UID` to a
+  dedicated unused host UID/GID pair with the same numeric value, at least
+  10000. Each concurrent slot needs its own identity and filesystem.
+- With `NOVA_TEST_CGROUP_ROOT` configured as above, run
+  `python -m pytest -q -rs tests/test_sandbox_runner_nsjail.py`. The opt-in
+  smoke test checks Python startup, mapped identity, input, output and cleanup.
+
+The opt-in suite also covers wall timeout, OOM and output truncation. For
+parallel acceptance, provision a second bounded tmpfs named `slot-b` and set
+`NOVA_TEST_NSJAIL_UID_SECOND` to its distinct unused host UID/GID. The parallel
+test checks filesystem separation, read-only source, socket denial and
+cancellation while the other task completes. These tests remain unverified
+on Docker Desktop. Run them only on the dedicated provisioned node.
+
+The supervisor can accept an executor instance as its execution callback.
+Keep the student endpoint disabled pending validation of the binary, policy,
+permissions, parallel task isolation, cancellation, resource pressure and recovery.
+The [experimental image build](../sandbox-runtime/README.md#experimental-resident-runner)
+packages a standard-library rootfs and candidate policy. It does not start
+a production service or provision a delegated cgroup subtree.
+
+Local Linux/amd64 build records (2026-12-14, Docker Desktop, no registry push):
+
+| Image | Local manifest digest |
+| --- | --- |
+| `nova-classroom-rootfs:base` | `sha256:ce993b555347e8d93a1342799ffbae6973fc783bc62a22f1e2172f40fd3b83c6` |
+| `nova-classroom-runner:3.6` | `sha256:68823be19aee7d1896621e458ec1d1ff61350b175dca3a515f22ce12756c4583` |
+
+The rootfs ran Python 3.12.16 as UID 1000 with a read-only workspace and
+inputs. A fixed CSV calculation wrote 42 to a writable artifact tmpfs.
+The filter test ran independently in the build stage. Neither check verifies
+the combined NsJail and cgroup execution path.
+
+After packaging the TLS service and adding fork denial verification, the local
+Runner manifest is `sha256:dd8574196d3313cce41b333da2399612dd27dae9bb4ac074a441879a52c25c8d`.
+The rootfs digest is unchanged. The build and self-check succeeded with no
+network or additional container capabilities at runtime.
+
+### Private Runner service
+
+The image includes `server.sandbox.runner_service`. Its default command still
+performs packaging checks and exits. On a provisioned Linux execution node,
+start the service explicitly with
+`python -B -m server.sandbox.runner_service --config /run/nova/runner.json`.
+Example settings, with paths resolved by the operator:
+
+```json
+{
+  "runner_id": "classroom-test-1",
+  "runner_epoch": "acceptance-1",
+  "host": "127.0.0.1",
+  "port": 8443,
+  "binary": "/opt/nova/nsjail",
+  "rootfs": "/opt/nova/rootfs",
+  "policy": "/opt/nova/python.policy",
+  "cgroups": "/sys/fs/cgroup/nova-tasks",
+  "slots": [
+    {"root": "/run/nova/slot-a", "uid": 12001},
+    {"root": "/run/nova/slot-b", "uid": 12002}
+  ],
+  "journal_dir": "/var/lib/nova-runner",
+  "token_file": "/run/nova/token",
+  "certificate": "/run/nova/server.pem",
+  "private_key": "/run/nova/server.key"
+}
+```
+
+The rootfs filesystem must be read-only. Each slot is a separate bounded tmpfs
+with a private launcher-owned root. The current launcher needs permission to
+map task identities, change ownership and create namespaces. The image's
+default unprivileged packaging check does not provide these permissions.
+Establish the permission matrix on the dedicated node before enabling execution.
+Create the persistent journal directory with mode 0700, owned by the launcher,
+and keep secrets outside the rootfs and slot mounts. The listener uses TLS and
+a shared service token. Configure Web with a certificate hostname and CA chain
+that its HTTPS client trusts. Open only the execution-node connection required
+by Web. The configuration has no student-supplied executable, mount or policy.
+
+The service validates protocol fields, duplicate HTTP headers, identity, token,
+input snapshots and request size before dispatch. It caps active request
+handlers at 32, times requests out and closes each connection after one response.
+A process lock prevents two services from opening the same SQLite journal.
+Graceful shutdown stops admission, signals active attempts and waits for cleanup.
+An interrupted running journal entry blocks admission after restart.
+
+Reservations, starts, results and ACKs are journalled before successful replies.
+A failed result commit leaves cleanup unconfirmed and quarantines the generation.
+The service currently exposes the base profile only. No Piston comparison,
+parallel namespace acceptance or classroom rollout is implied by protocol tests.
+
+### Disposable MySQL verification
+
+Run `python -B -m tests.load.classroom_mysql` from the project root with the
+development environment active and Docker running. The command creates a random
+`classroom_test_` database in a pinned MySQL 8.4 container, binds a random loopback
+port, applies the complete migration chain and runs foundation and classroom
+concurrency tests. It removes only its own container on exit. Passwords are
+random and redacted from output. No existing database is used.
+
+The 2026-12-14 run passed 14 tests, including actual MySQL table comments,
+concurrent idempotent submissions, two Worker instances sharing a constrained
+budget and single publication of completed results. The executor in this test
+is simulated. Add `--full` to run all tests with the disposable database and
+write a redacted report to `.artifacts/classroom-mysql-full.log`.
+
+### Local validation status
+
+On 2026-12-14 the focused Windows suite passed 105 tests with 8 platform or
+service-dependent skips. A non-root, disconnected Linux container passed 20
+component tests, including advisory journal locking and artifact descriptor
+checks. Four opt-in tests require delegated cgroups and a provisioned jail node.
+Ruff checks passed across `configs core gateway server tests scripts migrations`.
+
+The complete `tests` run used a freshly migrated disposable MySQL service and
+reported 2511 passed, 177 skipped and 2 failures. Both failures were in unchanged
+`tests/test_vision_execution.py`. An isolated rerun passed the batch concurrency
+case and reproduced the deadline assertion `240.0 < 240` (13 passed, 1 failed).
+These failures have not been fixed by the classroom changes. Retain the complete
+redacted log and verify them in the Linux CI environment before merging.
+
+Remaining release gates are the combined NsJail/cgroup permission matrix,
+parallel namespace and resource-pressure acceptance, durable node replacement
+cleanup, dependency-rich course profiles, browser-to-Runner 2/8/40-user tests
+and a pilot rollout with rollback rehearsal. The current base rootfs and local
+microbenchmark do not establish those results.
+
 ### Runner HTTPS protocol
 
 Web sends JSON with bearer authentication to `POST /v1/runner/{operation}`.

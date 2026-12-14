@@ -14,14 +14,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from server.infrastructure.mysql.models import SandboxClassroomQueueModel, SandboxClassroomTaskModel as Task
 
-from .classroom_tasks import _utc_now, decode_inputs
-from .runner_contracts import ResidentRunner, RunnerAttempt, RunnerEvent, RunnerFile, RunnerResult
-from .classroom_worker_services import authorize_classroom_task, publish_classroom_result
+from .classroom_tasks import _utc_now
+from .runner_contracts import PROFILES, ResidentRunner, RunnerAttempt, RunnerEvent, RunnerFile, RunnerResult, decode_inputs
+from .classroom_worker_services import (
+    authorize_classroom_continuation,
+    authorize_classroom_task,
+    publish_classroom_result,
+)
 
 
 ACTIVE_STATES = ("preparing", "running", "collecting", "recovering", "cancelling")
-# CPU in millicores, memory in MiB and maximum process count.
-PROFILES = {"python-base": (500, 256, 32), "python-heavy": (1000, 1024, 64)}
 OUTPUT_LIMIT = 64_000
 EVENT_PAGE_SIZE = 128
 logger = logging.getLogger(__name__)
@@ -38,7 +40,7 @@ class ClassroomWorker:
         runner_id: str,
         runner_epoch: str,
         workspace_id: str | None = None,
-        authorize: Callable[[AsyncSession, Task], Awaitable[bool]] = authorize_classroom_task,
+        authorize: Callable[[AsyncSession, Task], Awaitable[bool]] | None = None,
         publish: Callable[[AsyncSession, Task, RunnerResult], Awaitable[None]] = publish_classroom_result,
         slots: int = 2,
         profile_version: str = "python-base",
@@ -53,7 +55,8 @@ class ClassroomWorker:
         self.runner_id = runner_id
         self.runner_epoch = runner_epoch
         self.workspace_id = workspace_id
-        self.authorize = authorize
+        self.authorize = authorize or authorize_classroom_task
+        self.authorize_continuation = authorize or authorize_classroom_continuation
         self.publish = publish
         if profile_version not in PROFILES or len(budget) != 3 or any(
             cost > limit for cost, limit in zip(PROFILES[profile_version], budget, strict=True)
@@ -188,7 +191,10 @@ class ClassroomWorker:
             deadline = task.attempt_deadline
             start_requested = task.start_requested
             cursor = (task.output or {}).get("sequence", 0)
-            authorized = state not in ACTIVE_STATES or await self.authorize(db, task)
+            # A lost start response may leave a running attempt in preparing.
+            # _prepare_start still requires a live session before every start RPC.
+            check = self.authorize_continuation if start_requested else self.authorize
+            authorized = state not in ACTIVE_STATES or await check(db, task)
         if ack_pending:
             await self._acknowledge(attempt)
             return
@@ -249,7 +255,7 @@ class ClassroomWorker:
             finalized = result is not None and task.output["sequence"] == result.last_event_sequence
             if finalized:
                 assert result is not None
-                authorized = await self.authorize(db, task)
+                authorized = authorized and await self.authorize_continuation(db, task)
                 if authorized and task.status != "cancelling":
                     for stream in ("stdout", "stderr"):
                         tail = bytes.fromhex(task.output.pop(f"{stream}_tail", ""))

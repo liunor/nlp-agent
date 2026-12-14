@@ -205,3 +205,23 @@ to 23,642,112 bytes. Further runs are needed to establish steady state.
 The host used Docker Desktop on WSL2 with a read-only cgroup v2 mount.
 Dedicated Linux isolation, cross-task checks, real course dependencies,
 browser latency, production rollout and comparison with gVisor remain unverified.
+
+### Repeated local fixture runs
+
+On 2026-12-14 a repeat run exposed a benchmark assertion that assumed a whole
+stdout line arrived in one pipe read. The benchmark now combines all stdout
+chunks before checking the result and reports the fixed fixture's exit code
+and events on failure. Three fresh containers then each completed the 2/8/40
+waves and 1,000 lightweight tasks.
+
+| Trial | Container | Memory before / after (bytes) | 1,000-task completion P95 (ms) |
+| --- | --- | --- | --- |
+| 1 | `6980f8466b45` | 19,349,504 / 22,532,096 | 492.63 |
+| 2 | `096ad541ce06` | 19,668,992 / 23,511,040 | 494.76 |
+| 3 | `3accd52836b7` | 18,866,176 / 23,248,896 | 495.22 |
+
+Each trial ended with 7 supervisor FDs, 1 PID, zero temporary entries and
+zero OOM kills. This is three independent container microbenchmarks. Memory
+growth within each run still requires longer idle and trend measurements.
+The logs are in `.artifacts/classroom-benchmark-repeat-fixed.log`; the failed
+pre-fix run is retained in `.artifacts/classroom-benchmark-repeat.log`.

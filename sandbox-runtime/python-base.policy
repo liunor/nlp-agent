@@ -1,0 +1,11 @@
+ALLOW {
+    read, write, readv, writev, close, lseek, pread64, newfstat, newfstatat, statx,
+    openat, getdents64, readlink, readlinkat, access, faccessat, fcntl, ioctl,
+    getcwd, chdir, mkdir, mkdirat, unlink, unlinkat, rename, renameat, ftruncate,
+    mmap, munmap, mprotect, mremap, brk, madvise, arch_prctl, set_tid_address,
+    set_robust_list, rseq, futex, rt_sigaction, rt_sigprocmask, rt_sigreturn,
+    sigaltstack, getrandom, getpid, gettid, getuid, getgid, geteuid, getegid,
+    prlimit64, getrusage, clock_gettime, clock_nanosleep, sched_getaffinity,
+    execve, exit, exit_group
+}
+DEFAULT ERRNO(1)

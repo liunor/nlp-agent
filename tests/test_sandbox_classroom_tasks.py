@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -13,14 +13,101 @@ from core.identity import AuthenticatedPrincipal
 from configs.settings import settings
 from server.auth.dependencies import get_current_principal, get_database_session_claims, get_write_access
 from server.infrastructure.mysql.models import SandboxClassroomQueueModel, SandboxClassroomTaskModel
+from server.rbac.service import rbac_service
 from server.sandbox.classroom_worker import ClassroomWorker
 from server.sandbox.classroom_worker_services import publish_classroom_result
 from server.sandbox.controller import router
 from server.sandbox.runner_client import HttpResidentRunner
-from server.sandbox.runner_contracts import RunnerEvent, RunnerFile, RunnerResult
+from server.sandbox.runner_contracts import RunnerAttemptStatus, RunnerEvent, RunnerFile, RunnerResult
 from tests.load.fake_classroom_runner import FakeClassroomRunner
 from server.sandbox.service import sandbox_lifecycle_service
 from server.web.database_auth import DatabaseSessionClaims
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["logout", "expiry", "disabled", "revoke_all", "workspace", "before_publish"])
+async def test_classroom_authorization_across_start_and_publication(monkeypatch, change):
+    now = datetime.now(UTC).replace(tzinfo=None)
+    session = SimpleNamespace(
+        user_id="student", workspace_id="classroom", authorization_version=1,
+        revoked_at=None, expires_at=now + timedelta(hours=1),
+    )
+    principal = AuthenticatedPrincipal(user_id="student", workspace_ids={"classroom"}, authorization_version=1)
+    resolve = AsyncMock(return_value=principal)
+    monkeypatch.setattr(rbac_service, "principal_for_user_id", resolve)
+    task = SandboxClassroomTaskModel(
+        id="task", owner_user_id="student", workspace_id="classroom", auth_session_id="session",
+        authorization_version=1, attempt_id="attempt", claim_epoch=1, runner_id="runner", runner_epoch="boot",
+        status="preparing", wait_until=now + timedelta(minutes=1), attempt_deadline=now + timedelta(seconds=30),
+        source="print(42)", start_requested=False, result_ack_pending=False,
+    )
+    db = SimpleNamespace(get=AsyncMock(return_value=session), scalar=AsyncMock(return_value=task))
+    factory = MagicMock()
+    factory.return_value.__aenter__.return_value = db
+    factory.begin.return_value.__aenter__.return_value = db
+    runner = AsyncMock()
+    runner.status.return_value = None
+    publish = AsyncMock()
+    worker = ClassroomWorker(factory, runner, runner_id="runner", runner_epoch="boot", publish=publish)
+    attempt = worker._attempt(task)
+    await worker._reconcile(attempt)
+    runner.start.assert_awaited_once()
+    deadline = task.attempt_deadline
+    if change == "expiry":
+        session.expires_at = now
+    else:
+        session.revoked_at = now
+    if change == "disabled":
+        resolve.side_effect = PermissionError("inactive user")
+    elif change == "revoke_all":
+        resolve.return_value = principal.model_copy(update={"authorization_version": 2})
+    elif change == "workspace":
+        resolve.return_value = principal.model_copy(update={"workspace_ids": frozenset()})
+
+    runner.status.return_value = RunnerAttemptStatus("running", False)
+    runner.events.return_value = (RunnerEvent(1, "started"),)
+    await worker._reconcile(attempt)
+    if change in {"disabled", "revoke_all", "workspace"}:
+        runner.cancel.assert_awaited_once_with(attempt)
+        assert task.status == "cancelling"
+    else:
+        runner.cancel.assert_not_awaited()
+        assert task.status == "running"
+    assert task.attempt_deadline == deadline
+    if change == "before_publish":
+        resolve.side_effect = [principal, PermissionError("inactive user")]
+    runner.status.return_value = RunnerAttemptStatus("finished", True)
+    runner.events.return_value = (RunnerEvent(2, "stdout", b"42"),)
+    runner.result.return_value = RunnerResult(2, 0, "exited", ())
+    await worker._reconcile(attempt)
+    if change in {"logout", "expiry"}:
+        assert task.status == "completed" and task.output["stdout"] == "42"
+    else:
+        assert task.status == "cancelled" and task.output is None
+    runner.acknowledge_result.assert_awaited_once_with(attempt)
+    runner.start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [True, False])
+async def test_classroom_start_retry_requires_live_session(expired):
+    now = datetime.now(UTC).replace(tzinfo=None)
+    session = SimpleNamespace(
+        user_id="student", workspace_id="classroom", authorization_version=1,
+        revoked_at=None if expired else now, expires_at=now if expired else now + timedelta(hours=1),
+    )
+    task = SandboxClassroomTaskModel(
+        id="task", owner_user_id="student", workspace_id="classroom", auth_session_id="session",
+        authorization_version=1, attempt_id="attempt", claim_epoch=1, status="preparing",
+        wait_until=now + timedelta(minutes=1), source="print(42)", start_requested=True,
+    )
+    factory = MagicMock()
+    factory.begin.return_value.__aenter__.return_value = SimpleNamespace(
+        get=AsyncMock(return_value=session), scalar=AsyncMock(return_value=task),
+    )
+    worker = ClassroomWorker(factory, AsyncMock(), runner_id="runner", runner_epoch="boot")
+    assert await worker._prepare_start(worker._attempt(task)) is None
+    assert task.status == "cancelling"
 
 
 @pytest.mark.asyncio
@@ -213,7 +300,8 @@ async def test_classroom_task_http_lifecycle():
 
 
 @pytest.mark.asyncio
-async def test_classroom_publication_uses_sandbox_audit_and_artifact_store(tmp_path, monkeypatch):
+@pytest.mark.parametrize("status", ["completed", "cancelled"])
+async def test_classroom_publication_uses_sandbox_audit_and_artifact_store(tmp_path, monkeypatch, status):
     monkeypatch.setattr(settings, "NLP_AGENT_SANDBOX_ARTIFACT_STORE_ROOT", str(tmp_path))
     ensure_environment = AsyncMock(return_value=SimpleNamespace(id="environment"))
     monkeypatch.setattr(sandbox_lifecycle_service, "ensure_environment", ensure_environment)
@@ -222,11 +310,16 @@ async def test_classroom_publication_uses_sandbox_audit_and_artifact_store(tmp_p
     task = SandboxClassroomTaskModel(
         id="task", owner_user_id="student", workspace_id="classroom", auth_session_id="session",
         authorization_version=1, wait_until=datetime.now(UTC).replace(tzinfo=None),
-        status="completed", source_hash="source-hash", output={"started_at": "2026-12-11T01:00:00"},
+        status=status, source_hash="source-hash", output={"started_at": "2026-12-11T01:00:00"},
     )
     file = b"student,grade\n1,100\n"
     result = RunnerResult(1, 0, "exited", (RunnerFile("report.csv", sha256(file).hexdigest(), file),))
     await publish_classroom_result(db, task, result)
+    if status == "cancelled":
+        assert [record.__tablename__ for record in records] == ["nlp_sandbox_executions"]
+        assert records[0].status == "cancelled"
+        assert not task.artifact_ids and not list(tmp_path.iterdir())
+        return
     assert [record.__tablename__ for record in records] == ["nlp_sandbox_executions", "nlp_sandbox_artifacts"]
     assert records[0].lease_id is None
     assert records[1].execution_id == task.id

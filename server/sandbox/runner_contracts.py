@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+from base64 import b64decode
+from hashlib import sha256
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol
+
+# CPU in millicores, memory in MiB and maximum process count.
+PROFILES = {"python-base": (500, 256, 32), "python-heavy": (1000, 1024, 64)}
 
 
 @dataclass(frozen=True)
@@ -28,6 +34,27 @@ class RunnerFile:
     path: str
     sha256: str
     content: bytes
+
+
+def decode_inputs(snapshot: list[dict]) -> tuple[RunnerFile, ...]:
+    files = []
+    names = set()
+    total = 0
+    if len(snapshot) > 16:
+        raise ValueError("Too many input files.")
+    for item in snapshot:
+        path = item["path"]
+        if not re.fullmatch(r"[\w -][\w .-]{0,127}", path) or path.endswith((" ", ".")) or path.casefold() in names:
+            raise ValueError("Invalid or duplicate input filename.")
+        names.add(path.casefold())
+        if len(item["content_b64"]) > 1_398_104:
+            raise ValueError("Oversized input.")
+        data = b64decode(item["content_b64"], validate=True)
+        total += len(data)
+        if total > 1_048_576 or sha256(data).hexdigest() != item["sha256"]:
+            raise ValueError("Invalid classroom input size or digest.")
+        files.append(RunnerFile(path, item["sha256"], data))
+    return tuple(files)
 
 
 @dataclass(frozen=True)

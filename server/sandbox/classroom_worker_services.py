@@ -27,6 +27,11 @@ async def authorize_classroom_task(db: AsyncSession, task: SandboxClassroomTaskM
         or session.authorization_version != task.authorization_version
     ):
         return False
+    return await authorize_classroom_continuation(db, task)
+
+
+async def authorize_classroom_continuation(db: AsyncSession, task: SandboxClassroomTaskModel) -> bool:
+    """A running task outlives browser logout, but never account or workspace revocation."""
     try:
         principal = await rbac_service.principal_for_user_id(db, task.owner_user_id)
         principal.require_workspace(task.workspace_id)

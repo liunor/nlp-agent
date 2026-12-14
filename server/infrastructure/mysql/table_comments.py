@@ -99,6 +99,8 @@ TABLE_COMMENTS: dict[str, str] = {
     "nlp_sandbox_leases": "认证会话绑定的沙箱租约、过期与撤销状态。",
     "nlp_sandbox_executions": "沙箱执行的最小审计摘要，不保存代码或标准输出。",
     "nlp_sandbox_artifacts": "沙箱产物的受控存储指针与过期信息。",
+    "nlp_sandbox_classroom_queue": "课堂沙箱任务入队与领取的并发协调记录。",
+    "nlp_sandbox_classroom_tasks": "课堂沙箱任务、输入快照、执行状态与结果确认记录。",
 }
 
 

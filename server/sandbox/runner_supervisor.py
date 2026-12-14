@@ -2,12 +2,21 @@
 
 import asyncio
 from base64 import b64decode, b64encode
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 import json
 import secrets
 import sqlite3
 from time import time
+
+
+@dataclass(frozen=True)
+class ExecutionOutcome:
+    code: int | None
+    artifacts: list[dict]
+    reason: str
+    peak_memory_bytes: int
 
 
 class RunnerSupervisor:
@@ -57,7 +66,7 @@ class RunnerSupervisor:
             self.quarantined = True
             raise
 
-    def finish(self, job, reason, code=None, artifacts=()):
+    def finish(self, job, reason, code=None, artifacts=(), peak=None):
         job.update(
             state="cancelled" if reason == "cancelled" else "finished",
             result=dict(
@@ -65,10 +74,18 @@ class RunnerSupervisor:
                 exit_code=code,
                 reason=reason,
                 artifacts=list(artifacts),
+                peak_memory_bytes=peak,
             ),
             finished=time(),
         )
-        self.save(job)
+        try:
+            self.save(job)
+        except sqlite3.Error:
+            # A result is not safe to acknowledge until its journal commit succeeds.
+            job.pop("finished", None)
+            job.pop("result", None)
+            job["state"] = "collecting"
+            raise
 
     async def run(self, job, body):
         try:
@@ -95,8 +112,13 @@ class RunnerSupervisor:
                     dict(sequence=len(events) + 1, kind=kind, content_b64=content)
                 )
 
-            code, artifacts = await self.execute(body, emit, job["stop"])
-            self.finish(job, job.get("reason", "exited"), code, artifacts)
+            outcome = await self.execute(body, emit, job["stop"])
+            if isinstance(outcome, ExecutionOutcome):
+                reason = job.get("reason", outcome.reason)
+                self.finish(job, reason, outcome.code, outcome.artifacts if reason == "exited" else [], outcome.peak_memory_bytes)
+            else:
+                code, artifacts = outcome
+                self.finish(job, job.get("reason", "exited"), code, artifacts)
         except Exception:
             # Only a backend that returned normally has confirmed cleanup.
             self.quarantined = True
@@ -130,6 +152,22 @@ class RunnerSupervisor:
             job.setdefault("reason", reason)
             job["stop"].set()
 
+    async def close(self):
+        self.quarantined = True
+        failures = []
+        for job in self.jobs.values():
+            try:
+                self.stop(job, "cancelled")
+            except sqlite3.Error as error:
+                # A failed reserved-result commit must not leave other jobs running.
+                failures.append(error)
+        tasks = [job["task"] for job in self.jobs.values() if "task" in job]
+        if tasks:
+            async with asyncio.timeout(25):
+                await asyncio.gather(*tasks)
+        if failures:
+            raise ExceptionGroup("Runner shutdown journal failures", failures)
+
     async def handle(self, op, body):
         if any(body.get(k) != v for k, v in self.identity.items()):
             return 409, None
@@ -146,9 +184,10 @@ class RunnerSupervisor:
             if not 0 < (expiry - now).total_seconds() <= 120:
                 return 409, None
         if not job and op in ("reserve", "cancel"):
+            if len(self.jobs) >= 4096:
+                return 409, None
             if op == "reserve" and (
-                len(self.jobs) >= 4096
-                or sum("finished" in j and not j.get("ack") for j in self.jobs.values())
+                sum("finished" in j and not j.get("ack") for j in self.jobs.values())
                 >= 32
                 or self.quarantined
                 or body["profile_version"] != "python-base"
@@ -162,6 +201,7 @@ class RunnerSupervisor:
                 state="reserved",
                 expiry=expiry if op == "reserve" else now,
                 token=secrets.token_hex(32),
+                profile_version=body.get("profile_version", "python-base"),
                 stop=asyncio.Event(),
             )
             self.save(job)
@@ -198,6 +238,8 @@ class RunnerSupervisor:
         if "finished" in job or job["expiry"] <= now or job["stop"].is_set():
             return 409, None
         if op in ("reserve", "renew"):
+            if op == "reserve" and body["profile_version"] != job.get("profile_version", "python-base"):
+                return 409, None
             if op == "renew":
                 job["expiry"] = expiry
                 self.save(job)
