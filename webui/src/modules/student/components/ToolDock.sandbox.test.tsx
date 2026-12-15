@@ -1,8 +1,15 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { ToolDock } from "./ToolDock";
 
-const mocks = vi.hoisted(() => ({ lease: vi.fn(), usage: vi.fn(), execute: vi.fn(), restart: vi.fn() }));
-vi.mock("@/platform/http/api", () => ({ api: { ensureSandboxLease: mocks.lease, getSandboxUsage: mocks.usage, executeSandbox: mocks.execute, restartSandbox: mocks.restart } }));
+const mocks = vi.hoisted(() => ({
+  lease: vi.fn(), usage: vi.fn(), execute: vi.fn(), restart: vi.fn(),
+  mode: vi.fn(), submit: vi.fn(), task: vi.fn(), cancel: vi.fn(), artifact: vi.fn(),
+}));
+vi.mock("@/platform/http/api", () => ({ api: {
+  ensureSandboxLease: mocks.lease, getSandboxUsage: mocks.usage, executeSandbox: mocks.execute, restartSandbox: mocks.restart,
+  getClassroomMode: mocks.mode, submitClassroomTask: mocks.submit, getClassroomTask: mocks.task, cancelClassroomTask: mocks.cancel,
+  getSandboxArtifactUrl: mocks.artifact,
+} }));
 vi.mock("./FilesPanel", () => ({ FilesPanel: () => null }));
 vi.mock("./SandboxArtifactFrame", () => ({ SandboxArtifactFrame: () => null }));
 
@@ -21,11 +28,11 @@ it("shows stdout and a readable traceback together without terminal escape codes
   expect(output.textContent).toBe("中文输出 😀\nValueError: 中文错误");
 });
 
-function showSandbox() {
+function showSandbox(userId: string | null = null) {
   return render(<ToolDock open expanded={false} openTools={["sandbox"]} activeTool="sandbox" toolMenuOpen={false}
     onToolMenuOpenChange={vi.fn()} onOpenTool={vi.fn()} onReorderTools={vi.fn()} onCloseTool={vi.fn()}
     onActiveToolChange={vi.fn()} onExplainCode={vi.fn()} learningPanel={null} knowledgeBookPanel={null}
-    whiteboardPanel={null} filesUserId={null} filesWorkspaceId="default" />);
+    whiteboardPanel={null} filesUserId={userId} filesWorkspaceId="default" />);
 }
 
 beforeEach(() => {
@@ -34,8 +41,129 @@ beforeEach(() => {
   mocks.usage.mockReset();
   mocks.execute.mockReset();
   mocks.restart.mockReset();
+  mocks.mode.mockReset();
+  mocks.submit.mockReset();
+  mocks.task.mockReset();
+  mocks.cancel.mockReset();
+  mocks.artifact.mockReset();
+  sessionStorage.clear();
 });
 afterEach(() => { vi.useRealTimers(); });
+
+it("rejects oversized classroom inputs before sending a task", async () => {
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });
+  showSandbox("student");
+  await act(async () => {});
+  const file = new File([new Uint8Array(1048577)], "large.csv");
+  fireEvent.change(screen.getByLabelText(/输入文件/), { target: { files: [file] } });
+  fireEvent.click(screen.getByRole("button", { name: "运行代码" }));
+  await act(async () => {});
+  expect(mocks.submit).not.toHaveBeenCalled();
+  expect(screen.getByText(/合计不得超过/)).toBeInTheDocument();
+});
+
+it("submits, restores and cancels a classroom task without acquiring a Kernel", async () => {
+  const task = { task_id: "classroom-task", status: "queued", created_at: "2026-12-11", wait_until: "2026-12-11" };
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });
+  mocks.submit.mockResolvedValue(task);
+  mocks.task.mockImplementationOnce(() => new Promise(() => {})).mockResolvedValue(task);
+  mocks.cancel.mockResolvedValue({ ...task, status: "cancelled" });
+  const panel = showSandbox("student");
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "运行代码" }));
+  await act(async () => {});
+  expect(mocks.submit).toHaveBeenCalledWith(expect.any(String), expect.any(String));
+  expect(mocks.task).toHaveBeenCalledWith("classroom-task", expect.any(AbortSignal));
+  panel.unmount();
+  expect(mocks.task.mock.calls[0][1].aborted).toBe(true);
+  showSandbox("student");
+  await act(async () => {});
+  expect(mocks.task).toHaveBeenCalledTimes(2);
+  fireEvent.click(screen.getByRole("button", { name: "取消任务" }));
+  await act(async () => {});
+  expect(mocks.cancel).toHaveBeenCalledWith("classroom-task");
+  expect(screen.getByRole("button", { name: "取消任务" })).toBeDisabled();
+  expect(mocks.lease).not.toHaveBeenCalled();
+});
+
+it("ignores a late cancellation response after a new classroom task starts", async () => {
+  const first = { task_id: "first", status: "running" };
+  const second = { task_id: "second", status: "running" };
+  let finishCancel!: () => void;
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });
+  mocks.submit.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+  mocks.task.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, status: "completed" }).mockResolvedValue(second);
+  mocks.cancel.mockImplementation(() => new Promise((resolve) => {
+    finishCancel = () => resolve({ ...first, status: "cancelled" });
+  }));
+  showSandbox("student");
+  await act(async () => {});
+  const run = screen.getByRole("button", { name: "运行代码" });
+  await act(async () => { fireEvent.click(run); });
+  fireEvent.click(screen.getByRole("button", { name: "取消任务" }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+  await act(async () => { fireEvent.click(run); });
+  expect(mocks.task).toHaveBeenLastCalledWith("second", expect.any(AbortSignal));
+  await act(async () => { finishCancel(); });
+  expect(run).toBeDisabled();
+  expect(screen.getByRole("button", { name: "取消任务" })).toBeEnabled();
+});
+
+it("coalesces classroom notifications and clears the previous result on resubmit", async () => {
+  const task = { task_id: "current", status: "queued" };
+  let release!: () => void;
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });
+  mocks.submit.mockResolvedValueOnce(task).mockImplementation(() => new Promise(() => {}));
+  mocks.task.mockResolvedValueOnce(task).mockImplementationOnce(() => new Promise((resolve) => {
+    release = () => resolve({ ...task, status: "running" });
+  })).mockResolvedValue({ ...task, status: "completed", stdout: "第一轮输出" });
+  showSandbox("student");
+  await act(async () => {});
+  const run = screen.getByRole("button", { name: "运行代码" });
+  await act(async () => { fireEvent.click(run); });
+  expect(screen.queryByText("运行完成。")).toBeNull();
+  const notify = (detail: string) => window.dispatchEvent(new CustomEvent("classroom.task.updated", { detail }));
+  notify("another");
+  expect(mocks.task).toHaveBeenCalledTimes(1);
+  notify("current");
+  notify("current");
+  notify("current");
+  expect(mocks.task).toHaveBeenCalledTimes(2);
+  await act(async () => { release(); });
+  expect(mocks.task).toHaveBeenCalledTimes(3);
+  expect(screen.getByText("第一轮输出")).toBeVisible();
+  await act(async () => { fireEvent.click(run); });
+  expect(run).toHaveTextContent("正在提交");
+  expect(screen.queryByText("第一轮输出")).toBeNull();
+  fireEvent.change(screen.getByLabelText("沙箱代码"), { target: { value: "print(99)" } });
+  expect(screen.getByText(/本次运行使用提交时的版本/)).toBeVisible();
+});
+
+it("keeps the classroom mode when the worker temporarily stops accepting tasks", async () => {
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: false });
+  showSandbox("student");
+  await act(async () => {});
+  expect(screen.getByRole("button", { name: "运行代码" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "重试连接" })).toBeVisible();
+  expect(mocks.lease).not.toHaveBeenCalled();
+});
+
+it("shows the terminal classroom output and requests access to its artifacts", async () => {
+  const task = { task_id: "result-task", status: "queued", created_at: "2026-12-11", wait_until: "2026-12-11" };
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });
+  mocks.submit.mockResolvedValue(task);
+  mocks.task.mockResolvedValue({
+    ...task, status: "completed", stdout: "课堂输出", stderr: "", output_truncated: true, artifact_ids: ["report"],
+  });
+  mocks.artifact.mockResolvedValue({ url: "https://artifacts.example/report" });
+  showSandbox("student");
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "运行代码" }));
+  await act(async () => {});
+  expect(screen.getByText("课堂输出")).toBeVisible();
+  expect(screen.getByText("输出已截断。")).toBeVisible();
+  expect(mocks.artifact).toHaveBeenCalledWith("report");
+});
 
 it.each([400, 401, 403, 404])("stops automatically retrying terminal HTTP %i", async (status) => {
   mocks.lease.mockRejectedValue(Object.assign(new Error("rejected"), { status }));

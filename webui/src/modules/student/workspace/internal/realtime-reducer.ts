@@ -202,6 +202,15 @@ export function createRealtimeEventHandler({
     let event = rawEvent;
     if (!event || typeof event.type !== "string" || !event.type) return;
     if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) event = { ...event, payload: {} };
+    if (event.type === "classroom.task.updated") {
+      if (typeof event.payload.task_id === "string") {
+        window.dispatchEvent(new CustomEvent("classroom.task.updated", { detail: event.payload.task_id }));
+      }
+      return;
+    }
+    if (event.type === "connection.ready") {
+      window.dispatchEvent(new Event("classroom.task.refresh"));
+    }
     if (event.type === "command.error") {
       const requestId = event.request_id ?? (pendingRequests.current.size === 1 ? pendingRequests.current.keys().next().value : undefined);
       if (requestId) {

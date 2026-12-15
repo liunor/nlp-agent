@@ -52,3 +52,37 @@ for name in ("numpy", "pandas", "scipy", "scikit-learn", "torch", "transformers"
 Existing containers keep their original installed packages until the Manager
 replaces them. Deploy the rebuilt runtime digest and reset the runtime to use
 the updated profile; merely refreshing the browser does not upgrade a container.
+
+## Experimental resident Runner
+
+Run these commands from the repository root on Linux/amd64 with BuildKit.
+The Dockerfile-specific ignore list restricts the build context to the
+adapter and its build inputs. The existing Kernel image remains separate.
+
+```sh
+docker build -f sandbox-runtime/Dockerfile.runner --target classroom-rootfs -t nova-classroom-rootfs:base .
+docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges=true --network none nova-classroom-rootfs:base
+docker build -f sandbox-runtime/Dockerfile.runner -t nova-classroom-runner:3.6 .
+docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges=true --network none nova-classroom-runner:3.6
+```
+
+The build pins the Python base digest, NsJail 3.6 source commit and its Kafel
+submodule archive checksums. Debian packages come from the configured repositories
+and can change. Record the final image digest for each acceptance run.
+
+The build compiles the generated NsJail configuration against its protobuf schema.
+A non-root build step installs the candidate filter on a fixed Python process
+and checks CSV handling, socket denial and fork denial. The separate rootfs smoke test checks
+standard-library imports. The final image prints hashes and exits without opening
+a listener. These checks do not execute a student task through NsJail.
+
+The image also contains a private TLS service. On a provisioned Linux node,
+use `python -B -m server.sandbox.runner_service --config /run/nova/runner.json`
+with the paths, journal storage and task slots described in the
+[service configuration](../docs/sandbox-phase5.md#private-runner-service).
+The default image command remains a packaging check.
+
+Only the single-process base profile is included. It omits third-party packages
+and is unsuitable for plotting or machine-learning workloads. Use the
+[Linux acceptance procedure](../docs/sandbox-phase5.md#experimental-nsjail-acceptance-test)
+on an isolated node before considering any student access.

@@ -100,6 +100,7 @@ services:
       no_proxy: "localhost,127.0.0.1,::1,redis,mysql,nova-web,nova-worker,nova-monitor,nova-sandbox-manager,host.docker.internal,${NOVA_DIRECT_DOMAINS:-.cn,.xn--fiqs8s,api.deepseek.com,dashscope.aliyuncs.com,api.moonshot.cn,open.bigmodel.cn,ses.tencentcloudapi.com}"
       NLP_AGENT_LOG_DIR: /app/logs
       NLP_AGENT_LOG_SERVICE: nova-web
+      NLP_AGENT_SANDBOX_ARTIFACT_STORE_ROOT: "${NLP_AGENT_SANDBOX_ARTIFACT_STORE_ROOT:-/app/.data/classroom-artifacts}"
       NLP_AGENT_LOG_STDOUT: "${NLP_AGENT_LOG_STDOUT:-true}"
       NLP_AGENT_LOG_RETENTION_DAYS: "${NLP_AGENT_LOG_RETENTION_DAYS:-14}"
       # One async pool (10) plus the shared synchronous pool (10).

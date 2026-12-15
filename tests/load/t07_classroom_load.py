@@ -213,7 +213,13 @@ async def _login_user(
     total_users: int = 50,
 ) -> dict[str, Any]:
     await asyncio.sleep(max(0.0, start_at + ramp_seconds * index / max(1, total_users) - time.monotonic()))
-    client = httpx.AsyncClient(base_url=base_url, timeout=20, follow_redirects=False)
+    # Uvicorn closes idle sockets after five seconds. The login ramp leaves
+    # some user clients at that exact boundary before ws-ticket is requested.
+    # Retire pooled sockets earlier instead of retrying a failed ticket POST.
+    client = httpx.AsyncClient(
+        base_url=base_url, timeout=20, follow_redirects=False,
+        limits=httpx.Limits(keepalive_expiry=2.0),
+    )
     started = time.monotonic()
     try:
         response = await client.post(
