@@ -81,6 +81,7 @@ async def test_launcher_failure_never_reports_started(tmp_path):
                     reason="requires a provisioned Linux jail host")
 async def test_linux_nsjail_base_profile():
     root = Path(os.environ["NOVA_TEST_NSJAIL_DIR"])
+    handoffs = set(Path("/tmp").glob("nova-handoff-*"))
     executor = NsJailExecutor(
         binary=root / "nsjail", rootfs=root / "rootfs", policy=root / "python.policy",
         cgroups=Path(os.environ["NOVA_TEST_CGROUP_ROOT"]),
@@ -94,6 +95,12 @@ async def test_linux_nsjail_base_profile():
     source = """from pathlib import Path
 import os
 assert os.getuid() == 1000
+for fd in range(3, 128):
+    try:
+        os.fstat(fd)
+    except OSError:
+        continue
+    raise AssertionError(f'inherited launcher descriptor: {fd}')
 value = int(Path('inputs/data.csv').read_text())
 Path('artifacts/result.txt').write_text(str(value + 1))
 print(value)
@@ -107,6 +114,36 @@ print(value)
     assert b"".join(data for kind, data in events if kind == "stdout") == b"42\n"
     assert b64decode(result.artifacts[0]["content_b64"]) == b"43"
     assert not any((root / "slot").iterdir())
+    assert (root / "slot").stat().st_uid == os.getuid()
+    assert (root / "slot").stat().st_mode & 0o777 == 0o700
+    assert set(Path("/tmp").glob("nova-handoff-*")) == handoffs
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux" or not os.getenv("NOVA_TEST_NSJAIL_DIR"),
+                    reason="requires a provisioned Linux jail host")
+async def test_linux_nsjail_failed_handoff_is_cleaned(monkeypatch):
+    root = Path(os.environ["NOVA_TEST_NSJAIL_DIR"])
+    slot = JailSlot(root / "slot", int(os.environ["NOVA_TEST_NSJAIL_UID"]))
+    executor = NsJailExecutor(
+        binary=root / "nsjail", rootfs=root / "rootfs", policy=root / "python.policy",
+        cgroups=Path(os.environ["NOVA_TEST_CGROUP_ROOT"]), slots=(slot,),
+    )
+    before = Path("/proc/self/mountinfo").read_text()
+    handoffs = set(Path("/tmp").glob("nova-handoff-*"))
+    original = executor._run
+
+    async def missing_target(config, group, emit, stop, **kwargs):
+        return await original(config, group, emit, stop, mount_work=Path("/nonexistent-nova-handoff"))
+
+    monkeypatch.setattr(executor, "_run", missing_target)
+    events = []
+    result = await executor(dict(source="print('must not run')", inputs=[]), events.append, asyncio.Event())
+    assert result.reason == "runner_error" and not events
+    assert Path("/proc/self/mountinfo").read_text() == before
+    assert set(Path("/tmp").glob("nova-handoff-*")) == handoffs
+    slot.validate()
+    assert executor.available == [slot]
 
 
 @pytest.mark.asyncio
