@@ -164,6 +164,13 @@ protocol upgrade and application-ready stages. Failures remain failures and are
 not retried automatically. If upgrade succeeded but ready failed or was cancelled,
 the fixture closes that owned connection before returning or propagating cancellation.
 
+Each student's HTTP client retires idle pooled connections after two seconds,
+before the isolated Uvicorn server's default five-second keep-alive timeout.
+The login ramp can otherwise place a ticket POST exactly at the server's idle
+disconnect boundary. Cookies and CSRF state stay on the same client, and requests
+within a burst still reuse connections. Ticket POSTs are never retried to hide
+transport failures; the full login, WebSocket and workload assertions stay unchanged.
+
 ## Classroom Runner Docker smoke test
 
 From the repository root, activate the project environment with test dependencies

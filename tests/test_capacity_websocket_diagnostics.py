@@ -64,3 +64,75 @@ def test_ticket_trace_retains_no_http_headers_or_exception_details(monkeypatch):
     assert metrics["ticket_connection_reused"] and metrics["idle_before_ticket_ms"] >= 5100
     assert "private-" not in str(metrics)
     upgrade.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_idle_login_connection_is_retired_before_ticket_without_retry(monkeypatch):
+    """The login ramp must not race Uvicorn's five-second idle disconnect."""
+    requests = []
+    writers = set()
+    handlers = set()
+
+    async def serve(reader, writer):
+        handler = asyncio.current_task()
+        handlers.add(handler)
+        writers.add(writer)
+        try:
+            while True:
+                header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+                lines = header.decode("ascii").split("\r\n")
+                path = lines[0].split()[1]
+                fields = dict(line.lower().split(":", 1) for line in lines[1:] if line)
+                await reader.readexactly(int(fields.get("content-length", "0")))
+                requests.append((path, writer.get_extra_info("peername")))
+                payload = {
+                    "/api/v1/auth/login": '{"csrf_token":"fixture-csrf","workspace_ids":["workspace"]}',
+                    "/api/v1/auth/session": '{"csrf_token":"fixture-csrf","workspace_ids":["workspace"],"user_id":"user"}',
+                    "/api/v1/sessions": '{"session_id":"conversation"}',
+                    "/api/v1/auth/ws-ticket": '{"ticket":"fixture-ticket"}',
+                }[path].encode()
+                status = "201 Created" if path == "/api/v1/sessions" else "200 OK"
+                writer.write(
+                    f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\nSet-Cookie: nlp_session=fixture; Path=/\r\n\r\n".encode()
+                    + payload
+                )
+                await writer.drain()
+        except (asyncio.IncompleteReadError, TimeoutError, ConnectionError):
+            pass
+        finally:
+            writers.discard(writer)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except ConnectionError:
+                pass
+            handlers.discard(handler)
+
+    socket = AsyncMock()
+    socket.recv.return_value = '{"type":"connection.ready"}'
+    monkeypatch.setattr(load, "connect", AsyncMock(return_value=socket))
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    origin = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    user = None
+    try:
+        user = await load._login_user(
+            origin, origin, {"username": "fixture", "password": "fixture"}, 0, 0, time.monotonic()
+        )
+        assert user["client"] is not None
+        # Keep reuse within a burst, but retire before the server's five-second edge.
+        assert len({peer for _, peer in requests}) == 1
+        await asyncio.sleep(2.5)
+        result, metrics = await load._open_websocket(user, base_url=origin, origin=origin)
+        assert result is socket and metrics["status"] == "ready"
+        assert [path for path, _ in requests].count("/api/v1/auth/ws-ticket") == 1
+        assert requests[-1][1] != requests[0][1], "ticket reused an aging login connection"
+        assert user["client"].cookies.get("nlp_session") == "fixture"
+    finally:
+        if user and user["client"]:
+            await user["client"].aclose()
+        server.close()
+        await server.wait_closed()
+        for writer in tuple(writers):
+            writer.close()
+        await asyncio.wait_for(asyncio.gather(*handlers), 2)
