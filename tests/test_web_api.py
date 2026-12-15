@@ -670,6 +670,31 @@ def test_teacher_goals_and_reserved_resources_follow_the_public_http_contract(we
             }
 
 
+def test_teacher_question_id_is_scoped_and_validated(web_app, monkeypatch):
+    captured = []
+
+    def read_questions(self, **params):
+        captured.append(params)
+        return {"items": [], "total": 0}
+
+    monkeypatch.setattr(GatewayRepository, "list_student_user_ids", lambda self: {"student-a"})
+    monkeypatch.setattr(GatewayRepository, "question_activity", read_questions, raising=False)
+    app, _engine = web_app
+    path = "/api/v1/teacher/questions"
+    params = {"start_date": "2026-11-19", "end_date": "2026-11-19", "question_id": "q1"}
+    with TestClient(app) as client:
+        authenticate(client)
+        assert client.get(path, params={**params, "question_id": ""}).status_code == 422
+        assert client.get(path, params={**params, "question_id": "q" * 129}).status_code == 422
+        assert client.get(path, params={**params, "student_id": "unrelated"}).status_code == 403
+        response = client.get(path, params=params)
+        assert response.status_code == 200
+        assert response.json()["items"] == []
+    assert len(captured) == 1
+    assert captured[0]["question_id"] == "q1"
+    assert captured[0]["student_user_ids"] == {"student-a"}
+
+
 def test_teacher_ai_analysis_route_accepts_explicit_period_and_returns_generated_report(web_app, monkeypatch):
     captured = {}
 

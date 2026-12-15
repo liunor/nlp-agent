@@ -31,6 +31,17 @@ vi.mock("@/platform/http/api", () => ({
   api: { getTeacherQuestionActivity: vi.fn().mockResolvedValue({ summary: { question_count: 0, user_count: 0 }, items: [], total: 0, frequent: [], frequent_total: 0, page_size: 10 }), getSettings: getSettingsMock, getTeacherOverview: getTeacherOverviewMock, getTeacherCatalog, updateTeacherCatalog, generateTeacherAIAnalysis: generateTeacherAIAnalysisMock, updateTeacherAnalysisAnnotations: updateTeacherAnalysisAnnotationsMock, listClassroomMembers: vi.fn().mockResolvedValue({ items: [], total: 0 }), listClassrooms: listClassroomsMock, listJoinRequests: listJoinRequestsMock, getClassroomJoinCode: getClassroomJoinCodeMock, createClassroom: createClassroomMock, getTeacherBookDistributeTargets: getTeacherBookDistributeTargetsMock, distributeTeacherBook: distributeTeacherBookMock },
 }));
 
+async function chooseReportOption(label: string, value: string) {
+  fireEvent.mouseDown(screen.getByRole("combobox", { name: label }));
+  fireEvent.click(await screen.findByText(value, { selector: ".ant-select-item-option-content" }));
+}
+
+function renderReports(path = "") {
+  return render(<MemoryRouter initialEntries={["/teacher/reports" + path]}>
+    <Routes><Route path="/teacher/*" element={<TeacherRoutes />} /></Routes>
+  </MemoryRouter>);
+}
+
 describe("TeacherWorkspace catalog CRUD", () => {
   beforeEach(() => {
     updateTeacherCatalog.mockClear();
@@ -48,7 +59,7 @@ describe("TeacherWorkspace catalog CRUD", () => {
   it("uses user labels throughout everyone analytics", async () => {
     const original = await getTeacherOverviewMock();
     const data = { ...original, data_scope: { mode: "all_users", label: "所有人", student_count: 9 } };
-    render(<><StudentQuestionsPage data={data} /><LearningAnalysisPage data={data} /></>);
+    render(<MemoryRouter><StudentQuestionsPage data={data} /><LearningAnalysisPage data={data} /></MemoryRouter>);
     expect(screen.getByText("显示 1–8 / 共 9 名用户")).toBeVisible();
     const filters = screen.getByRole("region", { name: "学习分析筛选条件" });
     expect(within(filters).getByText("所有有效用户")).toBeVisible();
@@ -310,31 +321,73 @@ describe("TeacherWorkspace catalog CRUD", () => {
     expect(await screen.findByRole("heading", { name: "出题蓝图" })).toBeVisible();
   });
 
-  it("edits, disables, creates and deletes knowledge points", async () => {
+  it("edits a topic and saves the updated catalog payload", async () => {
     history.replaceState({}, "", "/teacher/topics"); render(<TeacherWorkspace />);
-    expect(await screen.findByRole("button", { name: "展开主题 Transformer" })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "展开主题 Transformer" }));
-    expect(screen.getByRole("button", { name: "选择知识点 注意力" })).toBeVisible();
+    const expandTopic = await screen.findByRole("button", { name: "展开主题 Transformer" });
+    expect(expandTopic).toBeVisible();
+    fireEvent.click(expandTopic);
     fireEvent.click(screen.getByRole("button", { name: "选择知识点 注意力" }));
     expect(screen.getByDisplayValue("注意力")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "选择主题 Transformer" }));
-    const topicName = screen.getByDisplayValue("Transformer"); fireEvent.change(topicName, { target: { value: "新版 Transformer" } });
-    const topicMenu = screen.getByRole("button", { name: "新版 Transformer目录选项" }).closest("details"); expect(topicMenu).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "新版 Transformer目录选项" }));
+    fireEvent.change(screen.getByDisplayValue("Transformer"), { target: { value: "新版 Transformer" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存教学目录" }));
+    await waitFor(() => expect(updateTeacherCatalog).toHaveBeenCalledWith("default", expect.objectContaining({
+      topics: [expect.objectContaining({
+        name: "新版 Transformer",
+        knowledge_points: [expect.objectContaining({ name: "注意力" })],
+      })],
+    })));
+  });
+
+  it("disables a topic and saves its status", async () => {
+    history.replaceState({}, "", "/teacher/topics"); render(<TeacherWorkspace />);
+    const expandTopic = await screen.findByRole("button", { name: "展开主题 Transformer" });
+    expect(expandTopic).toBeVisible();
+    fireEvent.click(expandTopic);
+    const topicMenu = screen.getByRole("button", { name: "Transformer目录选项" }).closest("details"); expect(topicMenu).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Transformer目录选项" }));
     fireEvent.click(within(topicMenu as HTMLElement).getByRole("button", { name: "停用主题" }));
-    expect(screen.getByRole("button", { name: "新版 Transformer目录选项" })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "新版 Transformer目录选项" }));
+    expect(screen.getByRole("button", { name: "Transformer目录选项" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "保存教学目录" }));
+    await waitFor(() => expect(updateTeacherCatalog).toHaveBeenCalledWith("default", expect.objectContaining({
+      topics: [expect.objectContaining({ name: "Transformer", status: "disabled" })],
+    })));
+  });
+
+  it("adds a knowledge point and saves it in the catalog payload", async () => {
+    history.replaceState({}, "", "/teacher/topics"); render(<TeacherWorkspace />);
+    const expandTopic = await screen.findByRole("button", { name: "展开主题 Transformer" });
+    expect(expandTopic).toBeVisible();
+    fireEvent.click(expandTopic);
+    const topicMenu = screen.getByRole("button", { name: "Transformer目录选项" }).closest("details"); expect(topicMenu).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Transformer目录选项" }));
     fireEvent.click(within(topicMenu as HTMLElement).getByRole("button", { name: "新增知识点" }));
     expect(screen.getByDisplayValue("新知识点")).toBeVisible();
-    const pointMenu = screen.getByRole("button", { name: "新知识点选项" }).closest("details"); expect(pointMenu).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "新知识点选项" }));
-    fireEvent.click(within(pointMenu as HTMLElement).getByRole("button", { name: "删除知识点" }));
-    expect(screen.getByRole("alertdialog", { name: "删除知识点“新知识点”？" })).toBeVisible();
-    expect(screen.getByDisplayValue("新知识点")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
-    expect(screen.queryByDisplayValue("新知识点")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "保存教学目录" }));
-    await waitFor(() => expect(updateTeacherCatalog).toHaveBeenCalledWith("default", expect.objectContaining({ topics: [expect.objectContaining({ name: "新版 Transformer", status: "disabled" })] })));
+    await waitFor(() => expect(updateTeacherCatalog).toHaveBeenCalledWith("default", expect.objectContaining({
+      topics: [expect.objectContaining({
+        name: "Transformer",
+        knowledge_points: [expect.objectContaining({ name: "注意力" }), expect.objectContaining({ name: "新知识点" })],
+      })],
+    })));
+  });
+
+  it("requires confirmation before deleting a knowledge point and saves the removal", async () => {
+    history.replaceState({}, "", "/teacher/topics"); render(<TeacherWorkspace />);
+    const expandTopic = await screen.findByRole("button", { name: "展开主题 Transformer" });
+    expect(expandTopic).toBeVisible();
+    fireEvent.click(expandTopic);
+    const pointMenu = screen.getByRole("button", { name: "注意力选项" }).closest("details"); expect(pointMenu).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "注意力选项" }));
+    fireEvent.click(within(pointMenu as HTMLElement).getByRole("button", { name: "删除知识点" }));
+    expect(screen.getByRole("alertdialog", { name: "删除知识点“注意力”？" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "选择知识点 注意力" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
+    expect(screen.queryByRole("button", { name: "选择知识点 注意力" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "保存教学目录" }));
+    await waitFor(() => expect(updateTeacherCatalog).toHaveBeenCalledWith("default", expect.objectContaining({
+      topics: [expect.objectContaining({ name: "Transformer", knowledge_points: [] })],
+    })));
   });
 
   it("creates, edits status and deletes an exercise blueprint", async () => {
@@ -502,27 +555,26 @@ describe("TeacherWorkspace catalog CRUD", () => {
   });
 
   it("renders a content diagnosis report with student-only scope", async () => {
-    history.replaceState({}, "", "/teacher/reports"); render(<TeacherWorkspace />);
-    expect(await screen.findByText("基于学生学习表现，定位需要重点关注的教学内容")).toBeVisible();
+    renderReports();
+    expect(await screen.findByRole("navigation", { name: "学习分析" })).toBeVisible();
     expect(screen.queryByText("AI CONTENT REPORT")).not.toBeInTheDocument();
     expect(screen.queryByText("CONTENT DIAGNOSIS")).not.toBeInTheDocument();
     expect(screen.queryByText("TEACHER MODE")).not.toBeInTheDocument();
     expect(screen.queryByText("Teacher workspace")).not.toBeInTheDocument();
     expect(screen.getByText("学生角色")).toBeVisible();
-    expect(screen.getByText("当前分析范围：近 30 天 · 全部教材内容 · 学生角色 · 9 名学生 · 8 次作答")).toBeVisible();
+    expect(screen.getByText("9 名学生 · 8 次作答")).toBeVisible();
     expect(screen.getByText("重点薄弱内容")).toBeVisible();
     expect(screen.getByText("近期下降内容")).toBeVisible();
     expect(screen.getByText("掌握较好内容")).toBeVisible();
-    expect(screen.getByText("尚未生成 AI 内容分析")).toBeVisible();
-    expect(screen.getByRole("button", { name: "生成 AI 内容分析" })).toBeVisible();
-    expect(screen.getByText("知识点诊断")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "AI 内容分析" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "提问明细" })).toBeNull();
+    expect(screen.getByRole("heading", { name: "知识点诊断" })).toBeVisible();
     expect(screen.getAllByText("概念掌握不足").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("作答 4 · 正确 2 · 上期 68%")).toBeVisible();
     expect(screen.getAllByText("样本充足").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByRole("img", { name: "内容掌握趋势折线图" })).toBeVisible();
-    expect(screen.getByRole("img", { name: "内容问题类型分布横向条形图" })).toBeVisible();
+    expect(screen.queryByRole("img", { name: "内容掌握趋势折线图" })).toBeNull();
     expect(screen.getAllByRole("button", { name: "查看详情 注意力" })).toHaveLength(2);
-    fireEvent.change(screen.getByRole("combobox", { name: "时间范围" }), { target: { value: "60" } });
+    await chooseReportOption("时间范围", "近 60 天");
     await waitFor(() => expect(getTeacherOverviewMock).toHaveBeenCalledWith("default", 60));
   });
 
@@ -546,21 +598,23 @@ describe("TeacherWorkspace catalog CRUD", () => {
       })),
     ];
 
-    render(<LearningAnalysisPage data={data} />);
+    render(<MemoryRouter><LearningAnalysisPage data={data} /></MemoryRouter>);
 
     expect(screen.getByText("2 个有证据知识点 · 7 个数据不足")).toBeVisible();
-    expect(document.querySelector(".teacher-analysis-insufficient-list")).toBeNull();
+    expect(screen.queryByText(/待补充知识点 1/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "展开 7 个数据不足知识点" }));
-    expect(document.querySelector(".teacher-analysis-insufficient-list")).toHaveTextContent("待补充知识点 1");
+    expect(screen.getByText(/待补充知识点 1/)).toBeVisible();
   });
 
   it("connects applied question dates to AI and shows insights without exercise diagnoses", async () => {
     generateTeacherAIAnalysisMock.mockResolvedValue({ status:"completed",source:"deepseek",summary:"集中解答注意力概念。",diagnoses:[],question_scope:{start_date:"2026-11-01",end_date:"2026-11-19",question_count:8,user_count:3},question_insights:[{title:"注意力答疑",observation:"不同用户提出了共同问题。",suggestions:["结合短句解释权重。"],sources:[{ref:"F1",kind:"frequent",question:"什么是自注意力？",question_count:3,user_count:3}]}] });
-    render(<LearningAnalysisPage data={await getTeacherOverviewMock()} />);
+    renderReports("/questions");
     await waitFor(() => expect(screen.getByRole("button",{name:"查询"})).not.toBeDisabled());
     fireEvent.change(screen.getByLabelText("提问开始日期"),{target:{value:"2026-11-01"}});
     fireEvent.change(screen.getByLabelText("提问结束日期"),{target:{value:"2026-11-19"}});
     fireEvent.click(screen.getByRole("button",{name:"查询"}));
+    fireEvent.click(screen.getByRole("link", {name:"AI 分析"}));
+    expect(screen.getByLabelText("提问开始日期")).toHaveValue("2026-11-01");
     fireEvent.click(screen.getByRole("button",{name:"生成 AI 内容分析"}));
     expect(await screen.findByRole("region",{name:"提问内容解读"})).toHaveTextContent("什么是自注意力？");
     expect(generateTeacherAIAnalysisMock).toHaveBeenCalledWith("default",expect.objectContaining({question_start_date:"2026-11-01",question_end_date:"2026-11-19"}));
@@ -569,13 +623,13 @@ describe("TeacherWorkspace catalog CRUD", () => {
 
   it("does not restore an expired report when regeneration fails", async () => {
     generateTeacherAIAnalysisMock.mockResolvedValueOnce({status:"completed",source:"deepseek",summary:"上一个范围的报告",diagnoses:[]}).mockRejectedValueOnce(new Error("网络失败"));
-    render(<LearningAnalysisPage data={await getTeacherOverviewMock()} />);
+    renderReports("/ai");
+    await screen.findByRole("button", {name:"应用提问范围"});
     fireEvent.click(screen.getByRole("button",{name:"生成 AI 内容分析"}));
     expect(await screen.findByText("上一个范围的报告")).toBeVisible();
-    await waitFor(() => expect(screen.getByRole("button",{name:"查询"})).not.toBeDisabled());
     fireEvent.change(screen.getByLabelText("提问开始日期"),{target:{value:"2026-11-01"}});
     fireEvent.change(screen.getByLabelText("提问结束日期"),{target:{value:"2026-11-19"}});
-    fireEvent.click(screen.getByRole("button",{name:"查询"}));
+    fireEvent.click(screen.getByRole("button",{name:"应用提问范围"}));
     fireEvent.click(screen.getAllByRole("button",{name:"重新生成分析"})[0]);
     expect(await screen.findByText("网络失败")).toBeVisible();
     expect(screen.queryByText("上一个范围的报告")).not.toBeInTheDocument();
@@ -584,12 +638,12 @@ describe("TeacherWorkspace catalog CRUD", () => {
   it("does not display an old AI result after question dates change", async () => {
     let complete!: (value: object) => void;
     generateTeacherAIAnalysisMock.mockReturnValue(new Promise((resolve) => {complete=resolve;}));
-    render(<LearningAnalysisPage data={await getTeacherOverviewMock()} />);
-    await waitFor(() => expect(screen.getByRole("button",{name:"查询"})).not.toBeDisabled());
+    renderReports("/ai");
+    await screen.findByRole("button", {name:"应用提问范围"});
     fireEvent.click(screen.getByRole("button",{name:"生成 AI 内容分析"}));
     fireEvent.change(screen.getByLabelText("提问开始日期"),{target:{value:"2026-11-01"}});
     fireEvent.change(screen.getByLabelText("提问结束日期"),{target:{value:"2026-11-19"}});
-    fireEvent.click(screen.getByRole("button",{name:"查询"}));
+    fireEvent.click(screen.getByRole("button",{name:"应用提问范围"}));
     await act(async () => complete({status:"completed",source:"deepseek",summary:"旧时间段结论",diagnoses:[]}));
     expect(screen.queryByText("旧时间段结论")).not.toBeInTheDocument();
     expect(screen.getByText("当前筛选条件已变化，请重新生成分析")).toBeVisible();
@@ -605,31 +659,48 @@ describe("TeacherWorkspace catalog CRUD", () => {
       summary: "本周期重点关注函数单调性，建议先复习定义域判断。",
       diagnoses: [{ knowledge_point_id: "attention", knowledge_point_name: "注意力", level: "high", problem: "定义域判断存在共性混淆。", evidence: ["掌握率 50%"], suggestions: ["回顾定义域与单调区间的关系"], confidence: "high", data_gaps: [] }],
     });
-    history.replaceState({}, "", "/teacher/reports"); render(<TeacherWorkspace />);
+    renderReports();
 
     expect(generateTeacherAIAnalysisMock).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("link", { name: "AI 分析" }));
     fireEvent.click(await screen.findByRole("button", { name: "生成 AI 内容分析" }));
     await waitFor(() => expect(generateTeacherAIAnalysisMock).toHaveBeenCalledWith("default", expect.objectContaining({ course_id: "all", content_scope: "all", period_days: 30, force_refresh: false })));
     expect(await screen.findByText("本周期重点关注函数单调性，建议先复习定义域判断。")).toBeVisible();
     expect(screen.getByText("模型：DeepSeek")).toBeVisible();
 
-    fireEvent.change(screen.getByRole("combobox", { name: "内容范围" }), { target: { value: "注意力" } });
+    await chooseReportOption("内容范围", "注意力");
     expect(screen.getByText("当前筛选条件已变化，请重新生成分析")).toBeVisible();
   });
 
+  it("shows empty states when no trends or problem types were recorded", async () => {
+    const data = structuredClone(await getTeacherOverviewMock());
+    data.learning_analysis.mastery_trend.series = [];
+    data.learning_analysis.problem_distribution = [];
+    render(<MemoryRouter initialEntries={["/teacher/reports/trends"]}>
+      <Routes><Route path="/teacher/reports/:section" element={<LearningAnalysisPage data={data} />} /></Routes>
+    </MemoryRouter>);
+    expect(screen.getByText("当前范围暂无掌握率记录")).toBeVisible();
+    expect(screen.getByText("当前范围暂无问题分类数据")).toBeVisible();
+    expect(screen.queryByRole("img", { name: "内容掌握趋势折线图" })).toBeNull();
+  });
+
   it("keeps conclusions and charts within the selected content range", async () => {
-    history.replaceState({}, "", "/teacher/reports"); render(<TeacherWorkspace />);
+    renderReports();
 
+    fireEvent.click(await screen.findByRole("link", { name: "掌握趋势" }));
     await screen.findByRole("img", { name: "内容掌握趋势折线图" });
-    fireEvent.change(screen.getByRole("combobox", { name: "内容范围" }), { target: { value: "位置编码" } });
+    const distribution = screen.getByRole("group", { name: "内容问题类型分布" });
+    expect(within(distribution).getByText("1 个 · 50%")).toBeVisible();
+    await chooseReportOption("内容范围", "位置编码");
 
+    expect(screen.getByText("当前范围暂无问题分类数据")).toBeVisible();
     expect(document.querySelector(".teacher-analysis-line-legend")).toHaveTextContent("位置编码");
     expect(document.querySelector(".teacher-analysis-line-legend")).not.toHaveTextContent("注意力");
   });
 
   it("expands a diagnosis into evidence and teacher-controlled actions", async () => {
-    history.replaceState({}, "", "/teacher/reports"); render(<TeacherWorkspace />);
-    await screen.findByText("知识点诊断");
+    renderReports();
+    await screen.findByRole("heading", { name: "知识点诊断" });
 
     fireEvent.click(screen.getByRole("button", { name: "查看建议 注意力" }));
     expect(screen.getByText("补充概念示例和变式练习")).toBeVisible();
@@ -680,7 +751,7 @@ describe("LearningAnalysisPage teacher annotations", () => {
 
   it("toggles follow on and off for a diagnosis", async () => {
     const data = structuredClone(await getTeacherOverviewMock());
-    render(<LearningAnalysisPage data={data} />);
+    render(<MemoryRouter><LearningAnalysisPage data={data} /></MemoryRouter>);
 
     fireEvent.click(await screen.findByRole("button", { name: "查看建议 注意力" }));
     fireEvent.click(screen.getByRole("button", { name: "标记关注 注意力" }));
@@ -694,7 +765,7 @@ describe("LearningAnalysisPage teacher annotations", () => {
 
   it("ignores a diagnosis and restores it from the ignored list", async () => {
     const data = structuredClone(await getTeacherOverviewMock());
-    render(<LearningAnalysisPage data={data} />);
+    render(<MemoryRouter><LearningAnalysisPage data={data} /></MemoryRouter>);
 
     fireEvent.click(await screen.findByRole("button", { name: "查看建议 注意力" }));
     fireEvent.click(screen.getByRole("button", { name: "忽略 注意力" }));
@@ -710,7 +781,7 @@ describe("LearningAnalysisPage teacher annotations", () => {
     const data = structuredClone(await getTeacherOverviewMock());
     data.truncated = true;
     data.data_completeness = { complete: false, evidence_truncated: true, criterion_truncated: false, message: "统计达到数据读取上限" };
-    render(<LearningAnalysisPage data={data} />);
+    render(<MemoryRouter><LearningAnalysisPage data={data} /></MemoryRouter>);
 
     expect(await screen.findByText("分析数据可能不完整")).toBeVisible();
     expect(screen.getByText("统计达到数据读取上限")).toBeVisible();
@@ -719,7 +790,7 @@ describe("LearningAnalysisPage teacher annotations", () => {
   it("surfaces an alert when annotations fail to save", async () => {
     updateTeacherAnalysisAnnotationsMock.mockRejectedValue(new Error("网络错误"));
     const data = structuredClone(await getTeacherOverviewMock());
-    render(<LearningAnalysisPage data={data} />);
+    render(<MemoryRouter><LearningAnalysisPage data={data} /></MemoryRouter>);
 
     fireEvent.click(await screen.findByRole("button", { name: "查看建议 注意力" }));
     fireEvent.click(screen.getByRole("button", { name: "标记关注 注意力" }));
@@ -731,15 +802,15 @@ describe("LearningAnalysisPage teacher annotations", () => {
 
   it("caps note entry at 2000 characters and shows a counter", async () => {
     const data = structuredClone(await getTeacherOverviewMock());
-    render(<LearningAnalysisPage data={data} />);
+    render(<MemoryRouter><LearningAnalysisPage data={data} /></MemoryRouter>);
 
     fireEvent.click(await screen.findByRole("button", { name: "查看建议 注意力" }));
     fireEvent.click(screen.getByRole("button", { name: "添加备注 注意力" }));
     const textarea = screen.getByRole("textbox", { name: "注意力备注" }) as HTMLTextAreaElement;
     expect(textarea).toHaveAttribute("maxlength", "2000");
-    expect(screen.getByText("0/2000")).toBeVisible();
+    expect(screen.getByText(/0\s*\/\s*2000/)).toBeVisible();
     fireEvent.change(textarea, { target: { value: "跟进课后练习" } });
-    expect(screen.getByText("6/2000")).toBeVisible();
+    expect(screen.getByText(/6\s*\/\s*2000/)).toBeVisible();
   });
 
   it("shows book distribution trigger only for developer/admin on topics and opens modal", async () => {

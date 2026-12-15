@@ -1,6 +1,10 @@
-import { initialQuestionPeriod, QuestionActivityPanel } from "./QuestionActivityPanel";
+import { Alert, Badge, Button, Card, ConfigProvider, Descriptions, Empty, Flex, Grid, Input, Menu, Progress, Select, Skeleton, Space, Table, Tag, Typography } from "antd";
+import zhCN from "antd/locale/zh_CN";
+import { NavLink, useNavigate, useParams } from "react-router-dom";
+import { NotFoundPage } from "@/app/NotFoundPage";
+import { initialQuestionPeriod, QuestionActivityPanel, QuestionQuery } from "./QuestionActivityPanel";
 import type { ReactNode } from "react";
-import { AlertCircle, ArrowDownRight, ArrowUpRight, BarChart3, Check, ChevronDown, CircleHelp, Eye, Flag, MessageSquare, RefreshCw, Sparkles, Undo2 } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, Flag, MessageSquare, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { api } from "@/platform/http/api";
@@ -29,21 +33,28 @@ function deltaText(current: number | null, previous: number | null) {
 }
 
 function TrendBadge({ item }: { item: LearningAnalysisDiagnosis }) {
-  if (item.trend === "down") return <span className="teacher-analysis-trend down"><ArrowDownRight size={13} />下降</span>;
-  if (item.trend === "up") return <span className="teacher-analysis-trend up"><ArrowUpRight size={13} />上升</span>;
-  return <span className="teacher-analysis-trend stable">{item.previous_mastery_rate == null ? "暂无对比" : item.mastery_rate != null && item.mastery_rate >= 80 ? "稳定" : "稳定偏低"}</span>;
+  if (item.trend === "down") return <Tag color="error">下降</Tag>;
+  if (item.trend === "up") return <Tag color="success">上升</Tag>;
+  return <Tag>{item.previous_mastery_rate == null ? "暂无对比" : item.mastery_rate != null && item.mastery_rate >= 80 ? "稳定" : "稳定偏低"}</Tag>;
 }
 
-function ConclusionCard({ label, item, tone, onView, personLabel = "学生" }: { label: string; personLabel?: string; item: LearningAnalysisDiagnosis | null; tone: string; onView: (id: string) => void }) {
-  return <article className={`teacher-analysis-conclusion-card ${tone}`}>
-    <div className="teacher-analysis-conclusion-label"><span>{label}</span><Sparkles size={15} /></div>
-    {item ? <>
-      <strong title={item.knowledge_point_name}>{item.knowledge_point_name}</strong>
-      <small>{item.content_name} · {item.student_count} 名{personLabel}涉及</small>
-      <div className="teacher-analysis-conclusion-meta"><b>{rateText(item.mastery_rate)}</b><TrendBadge item={item} /></div>
-    </> : <p className="teacher-analysis-empty-inline">暂无足够数据</p>}
-    {item && <><span className="teacher-analysis-conclusion-hint">与上期 {deltaText(item.mastery_rate, item.previous_mastery_rate)}</span><button className="teacher-analysis-conclusion-view" type="button" aria-label={`查看详情 ${item.knowledge_point_name}`} onClick={() => onView(item.knowledge_point_id)}>查看详情</button></>}
-  </article>;
+function ConclusionCard({ label, item, tone, onView, personLabel = "学生" }: { label: string; personLabel?: string; item: LearningAnalysisDiagnosis | null; tone: "error" | "warning" | "success"; onView: (id: string) => void }) {
+  return <Card>
+    <Flex vertical gap={12}>
+      <Flex align="center" justify="space-between">
+        <Badge status={tone} text={label} />
+        {item && <Button type="text" size="small" aria-label={`查看详情 ${item.knowledge_point_name}`}
+          icon={<ArrowUpRight size={16} />} onClick={() => onView(item.knowledge_point_id)} />}
+      </Flex>
+      {item ? <>
+        <Flex align="center" justify="space-between" gap={12}>
+          <Typography.Text strong ellipsis={{ tooltip: item.knowledge_point_name }} style={{ fontSize: 18 }}>{item.knowledge_point_name}</Typography.Text>
+          <Typography.Text strong style={{ fontSize: 22 }}>{rateText(item.mastery_rate)}</Typography.Text>
+        </Flex>
+        <Typography.Text type="secondary" ellipsis>{item.content_name} · {item.student_count} 名{personLabel} · 较上期 {deltaText(item.mastery_rate, item.previous_mastery_rate)}</Typography.Text>
+      </> : <Typography.Text type="secondary">暂无足够数据</Typography.Text>}
+    </Flex>
+  </Card>;
 }
 
 function buildPath(values: Array<number | null>, x: (index: number) => number, y: (value: number) => number) {
@@ -61,26 +72,30 @@ function MasteryTrendChart({ analysis }: { analysis: TeacherLearningAnalysis }) 
   const months = analysis.mastery_trend.months;
   const series = analysis.mastery_trend.series;
   const values = series.flatMap((item) => item.values).filter((value): value is number => value != null);
-  const rawMax = values.length ? Math.max(...values) : 0;
+  const compact = Grid.useBreakpoint().md === false;
+  if (!months.length || !values.length) return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前范围暂无掌握率记录" />;
+  const rawMax = Math.max(...values);
   const axisMax = rawMax === 0 ? 100 : Math.min(100, Math.max(10, Math.ceil((rawMax + 5) / 10) * 10));
   const chartHeight = Math.min(480, Math.max(300, 270 + series.length * 22));
   const left = 58;
   const right = 22;
   const top = 20;
   const bottom = 42;
-  const plotWidth = 900 - left - right;
+  const chartWidth = compact ? 360 : 900;
+  const plotWidth = chartWidth - left - right;
   const plotHeight = chartHeight - top - bottom;
   const x = (index: number) => months.length <= 1 ? left + plotWidth / 2 : left + (index / (months.length - 1)) * plotWidth;
   const y = (value: number) => top + plotHeight - (value / axisMax) * plotHeight;
   const yTicks = [0, axisMax / 4, axisMax / 2, axisMax * 0.75, axisMax];
   return <div className="teacher-analysis-chart-wrap">
+    <Typography.Text type="secondary">展示最需要关注的 5 个知识点，选择月份查看掌握率。</Typography.Text>
     <div className="teacher-analysis-chart-scroll">
-      <svg className="teacher-analysis-line-chart" role="img" aria-label="内容掌握趋势折线图" viewBox={`0 0 900 ${chartHeight}`} data-raw-max={rawMax} data-axis-max={axisMax}>
+      <svg className="teacher-analysis-line-chart" role="img" aria-label="内容掌握趋势折线图" viewBox={`0 0 ${chartWidth} ${chartHeight}`} data-raw-max={rawMax} data-axis-max={axisMax}>
         <title>最近五个月知识点掌握率趋势</title>
-        {yTicks.map((tick) => <g key={tick}><line className="teacher-analysis-grid" x1={left} x2={900 - right} y1={y(tick)} y2={y(tick)} /><text className="teacher-analysis-axis-label" x={left - 10} y={y(tick) + 4} textAnchor="end">{Math.round(tick)}%</text></g>)}
+        {yTicks.map((tick) => <g key={tick}><line className="teacher-analysis-grid" x1={left} x2={chartWidth - right} y1={y(tick)} y2={y(tick)} /><text className="teacher-analysis-axis-label" x={left - 10} y={y(tick) + 4} textAnchor="end">{Math.round(tick)}%</text></g>)}
         {months.map((month, index) => <text key={month.month} className="teacher-analysis-axis-label" x={x(index)} y={chartHeight - 13} textAnchor="middle">{month.label.slice(5)}</text>)}
         {series.map((item, index) => <path key={item.knowledge_point_id} className={`teacher-analysis-line-series ${index === 0 ? "primary" : ""}`} stroke={PROBLEM_COLORS[index % PROBLEM_COLORS.length]} d={buildPath(item.values, x, y)} />)}
-        {months.map((month, index) => <rect key={month.month} className="teacher-analysis-hover-target" x={x(index) - Math.max(24, plotWidth / Math.max(months.length, 1) / 2)} y={top} width={Math.max(48, plotWidth / Math.max(months.length, 1))} height={plotHeight} tabIndex={-1} role="button" aria-label={`查看${month.label}掌握率`} onMouseEnter={() => setHoverIndex(index)} onFocus={() => setHoverIndex(index)} onMouseLeave={() => setHoverIndex(null)} onBlur={() => setHoverIndex(null)} />)}
+        {months.map((month, index) => <rect key={month.month} className="teacher-analysis-hover-target" x={x(index) - Math.max(24, plotWidth / Math.max(months.length, 1) / 2)} y={top} width={Math.max(48, plotWidth / Math.max(months.length, 1))} height={plotHeight} tabIndex={0} role="button" aria-label={`查看${month.label}掌握率`} onMouseEnter={() => setHoverIndex(index)} onFocus={() => setHoverIndex(index)} onMouseLeave={() => setHoverIndex(null)} onBlur={() => setHoverIndex(null)} />)}
         {hoverIndex != null && <line className="teacher-analysis-hover-line" x1={x(hoverIndex)} x2={x(hoverIndex)} y1={top} y2={top + plotHeight} />}
       </svg>
     </div>
@@ -90,33 +105,49 @@ function MasteryTrendChart({ analysis }: { analysis: TeacherLearningAnalysis }) 
 }
 
 function ProblemDistributionChart({ items }: { items: TeacherLearningAnalysis["problem_distribution"] }) {
-  const visible = items.length ? items : ["概念掌握不足", "解题方法不熟", "易错点集中", "练习覆盖不足", "学习参与不足", "数据不足，暂不判断"].map((name) => ({ name, count: 0, percentage: 0 }));
-  const max = Math.max(1, ...visible.map((item) => item.count));
-  const chartHeight = Math.max(270, 62 + visible.length * 39);
-  return <div className="teacher-analysis-bar-chart-wrap"><svg className="teacher-analysis-bar-chart" role="img" aria-label="内容问题类型分布横向条形图" viewBox={`0 0 900 ${chartHeight}`}>
-    <title>内容问题类型分布</title>
-    {visible.map((item, index) => { const y = 25 + index * 39; const width = item.count ? Math.max(6, item.count / max * 650) : 0; return <g key={item.name}><text className="teacher-analysis-bar-label" x="0" y={y + 14}>{item.name}</text><rect className="teacher-analysis-bar-track" x="180" y={y} width="650" height="17" rx="8" /><rect className="teacher-analysis-bar" x="180" y={y} width={width} height="17" rx="8" fill={PROBLEM_COLORS[index % PROBLEM_COLORS.length]} /><text className="teacher-analysis-bar-value" x="850" y={y + 14} textAnchor="end">{item.count} 个 · {item.percentage}%</text></g>; })}
-  </svg></div>;
+  if (!items.some((item) => item.count > 0)) return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前范围暂无问题分类数据" />;
+  return <Flex vertical gap={16} role="group" aria-label="内容问题类型分布">
+    {items.map((item) => <div key={item.name}>
+      <Flex align="center" justify="space-between" gap={8} wrap>
+        <Typography.Text>{item.name}</Typography.Text>
+        <Typography.Text type="secondary">{item.count} 个 · {item.percentage}%</Typography.Text>
+      </Flex>
+      <Progress percent={item.percentage} showInfo={false} status="normal" aria-label={item.name} />
+    </div>)}
+  </Flex>;
 }
 
-function DiagnosisDetail({ item, focused, expanded, onToggle, onFocus, onIgnore, note, onNote, onNoteCommit }: { item: LearningAnalysisDiagnosis; focused: boolean; expanded: boolean; onToggle: () => void; onFocus: () => void; onIgnore: () => void; note: string; onNote: (value: string) => void; onNoteCommit: () => void }) {
+function DiagnosisDetail({ item, focused, onFocus, onIgnore, note, onNote, onNoteCommit }: {
+  item: LearningAnalysisDiagnosis;
+  focused: boolean;
+  onFocus: () => void;
+  onIgnore: () => void;
+  note: string;
+  onNote: (value: string) => void;
+  onNoteCommit: () => void;
+}) {
   const [noteOpen, setNoteOpen] = useState(false);
-  return <article className={`teacher-analysis-diagnosis ${focused ? "focused" : ""}`}>
-    <div className="teacher-analysis-diagnosis-main">
-      <div className="teacher-analysis-diagnosis-content"><small>{item.content_name}</small><strong>{item.knowledge_point_name}</strong></div>
-      <div className="teacher-analysis-diagnosis-rate"><b>{rateText(item.mastery_rate)}</b>{item.mastery_basis === "exercise" && <em className="teacher-analysis-basis" title="掌握率为整题级归因，非评分点粒度的评价">整题级</em>}<span>{item.student_count} 人 · 问题 {item.question_count}</span><small>作答 {item.attempt_count} · 正确 {item.correct_count} · 上期 {rateText(item.previous_mastery_rate)}</small></div>
-      <TrendBadge item={item} />
-      <div className="teacher-analysis-problem-cell"><span className={`teacher-analysis-problem ${item.problem_type === "—" ? "none" : ""}`}>{item.problem_type}</span><small className={`teacher-analysis-sufficiency ${item.data_sufficiency}`}>{item.data_sufficiency === "sufficient" ? "样本充足" : "样本不足"}</small></div>
-      <button className="teacher-analysis-view" type="button" aria-expanded={expanded} aria-label={`${expanded ? "收起建议" : "查看建议"} ${item.knowledge_point_name}`} onClick={onToggle}>{expanded ? "收起" : "查看建议"}<ChevronDown size={14} /></button>
-    </div>
-    {expanded && <div className="teacher-analysis-diagnosis-detail">
-      <div className="teacher-analysis-evidence"><div><span>分析结论</span><p>{item.recommendation.conclusion}</p></div><div><span>统计证据</span><p>{item.correct_count} / {item.attempt_count} 次作答正确，错误 {item.error_count ?? item.attempt_count - item.correct_count} 次；重复错误人数 {item.repeated_error_student_count ?? 0} 人；平均得分 {item.average_score == null ? "暂无" : item.average_score} 分；上期掌握率 {rateText(item.previous_mastery_rate)}。</p></div><div><span>建议动作</span><p>{item.recommendation.action}</p></div></div>
-      {item.weak_criteria.length > 0 && <div className="teacher-analysis-criteria"><span>重复错误评分点</span>{item.weak_criteria.map((criterion) => <em key={criterion.criterion}>{criterion.criterion} · 错误率 {criterion.error_rate}%</em>)}</div>}
-      {item.question_examples?.length ? <div className="teacher-analysis-question-examples"><span>题目示例</span>{item.question_examples.map((example) => <p key={example.question_id}>{example.question}</p>)}</div> : null}
-      <div className="teacher-analysis-actions"><button type="button" onClick={onFocus}>{focused ? <><Check size={14} />取消关注</> : <><Flag size={14} />标记关注</>} {item.knowledge_point_name}</button><button type="button" onClick={onIgnore}><Eye size={14} />忽略 {item.knowledge_point_name}</button><button type="button" onClick={() => setNoteOpen((value) => !value)}><MessageSquare size={14} />添加备注 {item.knowledge_point_name}</button></div>
-      {noteOpen && <><textarea aria-label={`${item.knowledge_point_name}备注`} value={note} maxLength={MAX_NOTE_LENGTH} onChange={(event) => onNote(event.target.value)} onBlur={onNoteCommit} placeholder="记录课堂观察或后续跟进计划…" /><small className="teacher-analysis-note-count">{note.length}/{MAX_NOTE_LENGTH}</small></>}
-    </div>}
-  </article>;
+  return <Flex vertical gap={14}>
+    <Descriptions column={1} size="small" items={[
+      { key: "finding", label: "分析结论", children: item.recommendation.conclusion },
+      { key: "evidence", label: "统计证据", children: `${item.correct_count} / ${item.attempt_count} 次作答正确，错误 ${item.error_count ?? item.attempt_count - item.correct_count} 次，重复错误人数 ${item.repeated_error_student_count ?? 0} 人，平均得分 ${item.average_score == null ? "暂无" : item.average_score + " 分"}，上期掌握率 ${rateText(item.previous_mastery_rate)}。` },
+      { key: "action", label: "建议动作", children: item.recommendation.action },
+      ...(item.weak_criteria.length ? [{ key: "criteria", label: "重复错误评分点", children: item.weak_criteria.map((criterion) =>
+        <Tag key={criterion.criterion}>{criterion.criterion} · 错误率 {criterion.error_rate}%</Tag>) }] : []),
+      ...(item.question_examples?.length ? [{ key: "examples", label: "题目示例", children: <div>{item.question_examples.map((example) =>
+        <p key={example.question_id}>{example.question}</p>)}</div> }] : []),
+    ]} />
+    <Space wrap>
+      <Button size="small" icon={focused ? <Check size={14} /> : <Flag size={14} />} onClick={onFocus}
+        aria-label={`${focused ? "取消关注" : "标记关注"} ${item.knowledge_point_name}`}>{focused ? "取消关注" : "标记关注"}</Button>
+      <Button size="small" icon={<MessageSquare size={14} />} aria-label={`添加备注 ${item.knowledge_point_name}`}
+        aria-expanded={noteOpen} onClick={() => setNoteOpen(!noteOpen)}>{note ? "编辑备注" : "添加备注"}</Button>
+      <Button type="text" size="small" aria-label={`忽略 ${item.knowledge_point_name}`} onClick={onIgnore}>忽略</Button>
+    </Space>
+    {noteOpen && <Input.TextArea aria-label={`${item.knowledge_point_name}备注`} value={note} maxLength={MAX_NOTE_LENGTH}
+      showCount={{ formatter: ({ count, maxLength }) => count + "/" + maxLength }} autoSize={{ minRows: 3, maxRows: 10 }} onChange={(event) => onNote(event.target.value)}
+      onBlur={onNoteCommit} placeholder="记录课堂观察或后续跟进计划…" />}
+  </Flex>;
 }
 
 function priorityLabel(level: TeacherAIDiagnosis["level"]) {
@@ -126,14 +157,29 @@ function priorityLabel(level: TeacherAIDiagnosis["level"]) {
 function AIDiagnosisCard({ item, base, focused, onFocus, onIgnore }: { item: TeacherAIDiagnosis; base: LearningAnalysisDiagnosis; focused: boolean; onFocus: () => void; onIgnore: () => void }) {
   const [showEvidence, setShowEvidence] = useState(false);
   const examples = item.question_examples ?? [];
-  return <article className={`teacher-analysis-ai-diagnosis ${item.level}`}>
-    <header><div><span>{item.knowledge_point_name}</span><strong>{priorityLabel(item.level)}</strong></div><small>{item.error_type} · 置信度 {item.confidence === "high" ? "高" : item.confidence === "low" ? "低" : "中"}</small></header>
-    <div className="teacher-analysis-ai-metrics"><div><span>掌握率</span><strong>{rateText(base.mastery_rate)}</strong></div><div><span>较上期</span><strong>{deltaText(base.mastery_rate, base.previous_mastery_rate)}</strong></div><div><span>涉及人数</span><strong>{base.student_count} 人</strong></div><div><span>作答次数</span><strong>{base.attempt_count} 次</strong></div></div>
-    <section><span>AI 判断</span><p>{item.problem}</p></section>
-    <section><span>教学参考建议</span><dl><div><dt>问题表现</dt><dd>{item.problem}</dd></div><div><dt>可能原因</dt><dd>{item.cause || item.problem}</dd></div><div><dt>参考做法</dt><dd><ol>{item.suggestions.map((suggestion) => <li key={suggestion}>{suggestion}</li>)}</ol></dd></div><div><dt>建议优先级</dt><dd>{priorityLabel(item.level)}</dd></div></dl></section>
-    {showEvidence && <div className="teacher-analysis-ai-evidence"><strong>判断依据（以后端统计为准）</strong>{item.evidence.map((evidence) => <p key={evidence}>{evidence}</p>)}{examples.length > 0 && <><strong>对应题目</strong>{examples.map((example) => <p key={example.question_id}>{example.question}</p>)}</>}</div>}
-    <footer><button type="button" onClick={() => setShowEvidence((value) => !value)}>{showEvidence ? "收起证据" : "查看证据"}</button><button type="button" onClick={onFocus}>{focused ? <><Check size={14} />取消关注</> : <><Flag size={14} />标记关注</>}</button><button type="button" onClick={onIgnore}><Eye size={14} />忽略</button></footer>
-  </article>;
+  return <Card type="inner" title={item.knowledge_point_name} extra={<Tag color={item.level === "high" ? "error" : "processing"}>{priorityLabel(item.level)}</Tag>}>
+    <Flex vertical gap={12}>
+      <Typography.Text type="secondary">{item.error_type} · 置信度 {item.confidence === "high" ? "高" : item.confidence === "low" ? "低" : "中"}</Typography.Text>
+      <Space wrap>
+        <Tag>掌握率 {rateText(base.mastery_rate)}</Tag><Tag>较上期 {deltaText(base.mastery_rate, base.previous_mastery_rate)}</Tag>
+        <Tag>{base.student_count} 人</Tag><Tag>{base.attempt_count} 次作答</Tag>
+      </Space>
+      <Descriptions size="small" column={1} items={[
+        { key: "problem", label: "问题表现", children: item.problem },
+        { key: "cause", label: "可能原因", children: item.cause || item.problem },
+        { key: "suggestions", label: "参考做法", children: <ol className="list-decimal pl-4">{item.suggestions.map((suggestion) => <li key={suggestion}>{suggestion}</li>)}</ol> },
+      ]} />
+      {showEvidence && <div>
+        <Typography.Text strong>判断依据</Typography.Text>{item.evidence.map((evidence) => <p key={evidence}>{evidence}</p>)}
+        {examples.length > 0 && <><Typography.Text strong>对应题目</Typography.Text>{examples.map((example) => <p key={example.question_id}>{example.question}</p>)}</>}
+      </div>}
+      <Space wrap>
+        <Button size="small" aria-expanded={showEvidence} onClick={() => setShowEvidence(!showEvidence)}>{showEvidence ? "收起证据" : "查看证据"}</Button>
+        <Button size="small" onClick={onFocus}>{focused ? "取消关注" : "标记关注"}</Button>
+        <Button size="small" onClick={onIgnore}>忽略</Button>
+      </Space>
+    </Flex>
+  </Card>;
 }
 
 function generatedTime(value: string | undefined) {
@@ -176,32 +222,61 @@ function AIAnalysisPanel({ state, result, error, onGenerate, analysis, ignored, 
   const baseById = new Map(analysis.diagnoses.map((item) => [item.knowledge_point_id, item]));
   const questionInsights = result?.question_insights ?? [];
   const statusText = state === "loading" ? "正在分析" : state === "completed" ? "分析完成" : state === "failed" ? !result ? "分析失败，请重试" : questionInsights.length ? "基础摘要 · AI 暂不可用" : aiDiagnoses.length ? "分析失败 · 已展示规则版诊断" : "暂无可分析数据" : state === "expired" ? "已过期" : "未生成";
-  return <section className={`teacher-analysis-ai-panel ${state}`} aria-label="AI 内容分析">
-    <header className="teacher-analysis-ai-header"><div><h2>AI 内容分析</h2><p>提问解读使用上方日期和关键词，练习诊断使用教材与时间筛选；提问次数不代表掌握程度。</p></div><div className="teacher-analysis-ai-header-actions"><span className={`teacher-analysis-ai-status ${state}`}>{state === "loading" && <RefreshCw size={13} className="spin" />}{statusText}</span><button type="button" onClick={onGenerate} disabled={state === "loading"}>{state === "not-generated" ? <Sparkles size={15} /> : <RefreshCw size={15} />}{state === "not-generated" ? "生成 AI 内容分析" : "重新生成分析"}</button></div></header>
-    {state === "not-generated" && <div className="teacher-analysis-ai-placeholder"><Sparkles size={23} /><div><strong>尚未生成 AI 内容分析</strong><p>点击后分析所选班级的提问与练习证据。未选择主题的提问也可解读；不会在进入页面时自动调用模型。</p></div></div>}
-    {state === "loading" && <div className="teacher-analysis-ai-placeholder"><RefreshCw size={23} className="spin" /><div><strong>正在整理提问与练习证据</strong><p>正在整理证据并等待 DeepSeek 返回结构化诊断，请稍候。</p></div></div>}
-    {state === "expired" && <div className="teacher-analysis-ai-expired"><AlertCircle size={18} /><div><strong>当前筛选条件已变化，请重新生成分析</strong><p>上一版 AI 结果对应旧的内容范围或时间范围，暂不作为当前判断。</p></div><button type="button" onClick={onGenerate}>重新生成分析</button></div>}
+  return <section aria-label="AI 内容分析"><Card><Flex vertical gap={16} className="break-words">
+    <Flex wrap align="center" gap={12}>
+      <h2 className="text-xl font-semibold">AI 内容分析</h2>
+      <Tag>{statusText}</Tag>
+      <Button type="primary" className="ml-auto" icon={<Sparkles size={16} />} onClick={onGenerate} loading={state === "loading"}>
+        {state === "not-generated" ? "生成 AI 内容分析" : "重新生成分析"}
+      </Button>
+    </Flex>
+    {state === "not-generated" && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="点击生成后，结合所选班级的提问和练习记录分析。提问次数不代表掌握程度。" />}
+    {state === "loading" && <Skeleton active />}
+    {state === "expired" && <Alert type="warning" showIcon title="当前筛选条件已变化，请重新生成分析" />}
     {(state === "completed" || state === "failed") && result && <>
-      <div className="teacher-analysis-ai-summary"><p>{result.summary}</p><div className="teacher-analysis-ai-meta"><span>练习范围：{analysis.scope.period_label}</span><span>参与人数：{analysis.scope.student_count} 人</span><span>作答：{analysis.scope.attempt_count} 次</span><span>生成：{generatedTime(result.generated_at)}</span><span>模型：{result.source === "deepseek" ? result.model : `${result.model} · 规则兜底`}</span></div></div>
-      {result.message && <div className="teacher-analysis-ai-message"><AlertCircle size={15} />{result.message}</div>}
-      {questionInsights.length > 0 && <section className="teacher-ai-question-insights" aria-label="提问内容解读">
-        <header><h3>提问内容解读</h3><p>{result.question_scope?.start_date} 至 {result.question_scope?.end_date} · {result.question_scope?.question_count ?? 0} 次提问 · {result.question_scope?.user_count ?? 0} 人。{result.question_scope?.search && `关键词：${result.question_scope.search}。`}仅说明提问关注点，不判断掌握程度。{result.question_scope?.sampled && "基于高频问题与部分提问样例。"}</p></header>
-        {questionInsights.map((item,index) => <article key={index}><h4>{item.title}</h4><p>{item.observation}</p><ul>{item.sources.map((source) => <li key={source.ref}><q>{source.question}</q>{source.kind === "frequent" ? ` · ${source.question_count} 次提问 / ${source.user_count} 人` : " · 提问样例"}</li>)}</ul><strong>答疑建议</strong><ul>{item.suggestions.map((value,i) => <li key={i}>{value}</li>)}</ul></article>)}
+      <Typography.Text strong>{result.summary}</Typography.Text>
+      <Space wrap>
+        <span>练习范围：{analysis.scope.period_label}</span><span>参与人数：{analysis.scope.student_count} 人</span>
+        <span>作答：{analysis.scope.attempt_count} 次</span><span>生成：{generatedTime(result.generated_at)}</span>
+        <span>模型：{result.source === "deepseek" ? result.model : `${result.model} · 规则兜底`}</span>
+      </Space>
+      {result.message && <Alert title={result.message} showIcon />}
+      {questionInsights.length > 0 && <section aria-label="提问内容解读">
+        <Typography.Title level={4}>提问内容解读</Typography.Title>
+        <Typography.Text type="secondary">{result.question_scope?.start_date} 至 {result.question_scope?.end_date} · {result.question_scope?.question_count ?? 0} 次提问 · {result.question_scope?.user_count ?? 0} 人。{result.question_scope?.search && `关键词：${result.question_scope.search}。`}仅说明提问关注点，不判断掌握程度。{result.question_scope?.sampled && "基于高频问题与部分提问样例。"}</Typography.Text>
+        {questionInsights.map((item, index) => <Card key={index} className="mt-3" type="inner" title={item.title}>
+          <Typography.Paragraph>{item.observation}</Typography.Paragraph>
+          {item.sources.map((source) => <p key={source.ref}><q>{source.question}</q>{source.kind === "frequent" ? ` · ${source.question_count} 次提问 / ${source.user_count} 人` : " · 提问样例"}</p>)}
+          <Typography.Text strong>答疑建议</Typography.Text>
+          <ul className="list-disc pl-5">{item.suggestions.map((value, i) => <li key={i}>{value}</li>)}</ul>
+        </Card>)}
       </section>}
-      {aiDiagnoses.length > 0 ? <div className="teacher-analysis-ai-diagnoses">{aiDiagnoses.map((item) => { const base = baseById.get(item.knowledge_point_id); return base ? <AIDiagnosisCard key={item.knowledge_point_id} item={item} base={base} focused={focused.has(item.knowledge_point_id)} onFocus={() => onFocus(item.knowledge_point_id)} onIgnore={() => onIgnore(item.knowledge_point_id)} /> : null; })}</div> : <div className="teacher-analysis-ai-no-diagnosis">{questionInsights.length ? "暂无足够练习证据判断知识掌握程度，以上已展示提问内容解读。" : "当前范围暂无可分析的提问或足够的练习证据。"}</div>}
+      {aiDiagnoses.length ? aiDiagnoses.map((item) => {
+        const base = baseById.get(item.knowledge_point_id);
+        return base && <AIDiagnosisCard key={item.knowledge_point_id} item={item} base={base} focused={focused.has(item.knowledge_point_id)}
+          onFocus={() => onFocus(item.knowledge_point_id)} onIgnore={() => onIgnore(item.knowledge_point_id)} />;
+      }) : <Typography.Text type="secondary">{questionInsights.length ? "暂无足够练习证据判断知识掌握程度，以上已展示提问内容解读。" : "当前范围暂无可分析的提问或足够的练习证据。"}</Typography.Text>}
     </>}
-    {state === "failed" && error && <div className="teacher-analysis-ai-message"><AlertCircle size={15} />{error}</div>}
-  </section>;
+    {state === "failed" && error && <Alert type="error" showIcon title={error} />}
+  </Flex></Card></section>;
 }
 
+const reportPages = [
+  ["", "知识点诊断"], ["questions", "提问明细"], ["frequent", "共同高频问题"],
+  ["trends", "掌握趋势"], ["ai", "AI 分析"],
+].map(([path, label]) => ({ path, label, value: path ? "/teacher/reports/" + path : "/teacher/reports" }));
+
 export function LearningAnalysisPage({ data, workspaceId = "default", classroomId, headerControls, onPeriodChange }: { data: TeacherOverview; workspaceId?: string; classroomId?: string; headerControls?: ReactNode; onPeriodChange?: (days: number) => void }) {
+  const compact = Grid.useBreakpoint().md === false;
+  const navigate = useNavigate();
+  const { section = "", questionId } = useParams();
   useEffect(() => {
     window.scrollTo(0, 0);
     const container = document.querySelector(".teacher-content");
     if (container) {
       container.scrollTop = 0;
     }
-  }, []);
+  }, [section, questionId]);
   const aiGeneration = useRef(0);
   const [questionPeriod, setQuestionPeriod] = useState(initialQuestionPeriod);
   const everyone = data.data_scope?.mode === "all_users";
@@ -273,15 +348,130 @@ export function LearningAnalysisPage({ data, workspaceId = "default", classroomI
       setAIError(reason instanceof Error ? reason.message : String(reason));
     }
   };
-  return <div className="teacher-analysis-stack">
-    <section className="teacher-analysis-hero"><div><h2>基于学生学习表现，定位需要重点关注的教学内容</h2><p>统计结果只作为教学判断证据，不自动生成教案、不修改教学计划。</p></div>{headerControls ?? <BarChart3 size={47} />}</section>
-    <QuestionActivityPanel workspaceId={workspaceId} classroomId={classroomId} onPeriodApplied={(value) => { setQuestionPeriod(value); expireAI(); }} />
-    {(truncated || saveState !== "idle") && <div className="teacher-analysis-alerts">{truncated && <div className="teacher-analysis-alert truncation" role="status"><AlertCircle size={16} /><div><strong>分析数据可能不完整</strong><p>{completenessMessage}</p></div></div>}{saveState === "error" && <div className="teacher-analysis-alert error" role="alert"><AlertCircle size={16} /><div><strong>保存失败</strong><p>{saveError || "关注、忽略或备注未能保存，刷新后可能丢失。"}<button type="button" onClick={retrySave}>重试</button></p></div></div>}{saveState === "saving" && <div className="teacher-analysis-save-status" role="status"><RefreshCw size={13} className="spin" />正在保存关注/忽略/备注…</div>}{saveState === "saved" && <div className="teacher-analysis-save-status saved" role="status"><Check size={13} />已保存</div>}</div>}
-    <section className="teacher-analysis-filters" aria-label="学习分析筛选条件"><label>教材/课程<select aria-label="教材/课程" value={selectedCourse} onChange={(event) => { setSelectedCourse(event.target.value); expireAI(); }}><option key="all" value="all">全部教材内容</option>{courseOptions.map((option) => <option key={`course-${option}`} value={option}>{option}</option>)}</select></label><label>内容范围<select aria-label="内容范围" value={selectedPoint} onChange={(event) => { setSelectedPoint(event.target.value); expireAI(); }}><option key="all" value="all">全部主题与知识点</option>{pointOptions.map((option) => <option key={`point-${option}`} value={option}>{option}</option>)}</select></label><label>时间范围<select aria-label="时间范围" value={String(analysis.scope.period_days)} onChange={(event) => { expireAI(); onPeriodChange?.(Number(event.target.value)); }}><option key="30" value="30">近 30 天</option><option key="60" value="60">近 60 天</option><option key="90" value="90">近 90 天</option></select></label><div className="teacher-analysis-fixed-role"><span>{everyone ? "统计对象" : "学生角色"}</span><strong>{everyone ? "所有有效用户" : "学生"}</strong></div><div className="teacher-analysis-sample"><CircleHelp size={15} /><span>当前分析范围：{analysis.scope.period_label} · {selectedCourse === "all" ? "全部教材内容" : selectedCourse} · {everyone ? "所有有效用户" : "学生角色"} · {analysis.scope.student_count} 名{personLabel} · {analysis.scope.attempt_count} 次作答</span></div></section>
-    <AIAnalysisPanel state={aiState} result={aiResult} error={aiError} onGenerate={() => void generate()} analysis={scopedAnalysis} ignored={ignored} focused={focused} onFocus={focus} onIgnore={ignore} />
-    <section className="teacher-analysis-conclusions" aria-label="内容分析结论"><ConclusionCard personLabel={personLabel} label="重点薄弱内容" item={scopedAnalysis.conclusions.weak} tone="weak" onView={viewDiagnosis} /><ConclusionCard personLabel={personLabel} label="近期下降内容" item={scopedAnalysis.conclusions.declining} tone="declining" onView={viewDiagnosis} /><ConclusionCard personLabel={personLabel} label="掌握较好内容" item={scopedAnalysis.conclusions.good} tone="good" onView={viewDiagnosis} /></section>
-    <section className="teacher-analysis-panel teacher-analysis-diagnosis-panel"><header><div><h2>知识点诊断</h2><p>优先展示有练习证据的知识点；数据不足的目录项收纳在下方，不参与判断。</p></div><span className="teacher-analysis-count">{evidenceDiagnoses.length} 个有证据知识点{insufficientDiagnoses.length ? ` · ${insufficientDiagnoses.length} 个数据不足` : ""}</span></header>{evidenceDiagnoses.length ? <><div className="teacher-analysis-diagnosis-head"><span>内容 / 知识点</span><span>掌握情况</span><span>变化趋势</span><span>问题类型 / 样本</span><span>操作</span></div><div className="teacher-analysis-diagnosis-list">{evidenceDiagnoses.map((item) => <div id={`teacher-analysis-diagnosis-${item.knowledge_point_id}`} key={item.knowledge_point_id}><DiagnosisDetail item={item} focused={focused.has(item.knowledge_point_id)} expanded={expandedDiagnosis === item.knowledge_point_id} onToggle={() => setExpandedDiagnosis((current) => current === item.knowledge_point_id ? null : item.knowledge_point_id)} onFocus={() => focus(item.knowledge_point_id)} onIgnore={() => ignore(item.knowledge_point_id)} note={notes[item.knowledge_point_id] ?? ""} onNote={(value) => handleNote(item.knowledge_point_id, value)} onNoteCommit={commitNotes} /></div>)}</div></> : <div className="teacher-analysis-empty"><AlertCircle size={18} />暂无足够的练习证据生成诊断。</div>}{insufficientDiagnoses.length > 0 && <div className="teacher-analysis-insufficient"><button type="button" aria-expanded={showInsufficient} onClick={() => setShowInsufficient((value) => !value)}>{showInsufficient ? "收起" : "展开"} {insufficientDiagnoses.length} 个数据不足知识点<ChevronDown size={14} /></button>{showInsufficient && <div className="teacher-analysis-insufficient-list">{insufficientDiagnoses.map((item) => <div className="teacher-analysis-insufficient-item" key={item.knowledge_point_id}><div><small>{item.content_name}</small><strong>{item.knowledge_point_name}</strong></div><span>暂无练习证据 · 补充作答后再判断</span></div>)}</div>}</div>}{ignoredDiagnoses.length > 0 && <div className="teacher-analysis-ignored"><button type="button" aria-expanded={showIgnored} onClick={() => setShowIgnored((value) => !value)}>{showIgnored ? "收起" : "展开"} {ignoredDiagnoses.length} 个已忽略知识点<ChevronDown size={14} /></button>{showIgnored && <div className="teacher-analysis-ignored-list">{ignoredDiagnoses.map((item) => <div className="teacher-analysis-ignored-item" key={item.knowledge_point_id}><div><small>{item.content_name}</small><strong>{item.knowledge_point_name}</strong></div><button type="button" onClick={() => ignore(item.knowledge_point_id)}><Undo2 size={13} />恢复</button></div>)}</div>}</div>}</section>
-    <section className="teacher-analysis-chart-grid"><article className="teacher-analysis-panel"><header><div><h2>内容掌握趋势</h2><p>默认展示最需要关注的 5 个知识点，悬浮查看每月掌握率。</p></div></header><MasteryTrendChart analysis={scopedAnalysis} /></article><article className="teacher-analysis-panel"><header><div><h2>内容问题分布</h2><p>按问题类型比较诊断数量，数据不足不会被强行归类。</p></div></header><ProblemDistributionChart items={scopedAnalysis.problem_distribution} /></article></section>
-    <section className="teacher-analysis-note"><CircleHelp size={16} /><span>{everyone ? "本页统计所有有效账号的学习记录；" : "本页只统计 RBAC 角色为“学生”的学习记录；"}判断权留给教师，页面不会自动调整课程或发布练习。</span></section>
-  </div>;
+  const current = reportPages.find(({ path }) => path === section);
+  if (!current || (questionId && section !== "questions")) {
+    return <NotFoundPage />;
+  }
+  const applyQuestionPeriod = (value: typeof questionPeriod) => {
+    setQuestionPeriod(value);
+    expireAI();
+  };
+  const questions = section === "questions" || section === "frequent";
+  const toggleDiagnosis = (id: string) => setExpandedDiagnosis((current) => current === id ? null : id);
+  const toggleButton = (item: LearningAnalysisDiagnosis) => {
+    const open = expandedDiagnosis === item.knowledge_point_id;
+    return <Button type="link" size="small" aria-expanded={open}
+      aria-label={`${open ? "收起建议" : "查看建议"} ${item.knowledge_point_name}`}
+      onClick={() => toggleDiagnosis(item.knowledge_point_id)}>{open ? "收起" : "查看建议"}</Button>;
+  };
+  const choose = (options: string[], all: string) => [
+    { label: all, value: "all" }, ...options.map((value) => ({ value, label: value })),
+  ];
+  return <ConfigProvider locale={zhCN} button={{ autoInsertSpace: false }}
+    theme={{ token: { colorPrimary: "#6254c9", borderRadius: 8, controlHeight: 36 }, components: {
+      Menu: { itemBg: "transparent", horizontalLineHeight: "48px" },
+      Table: { headerBg: "#f7f8fb" },
+    } }}>
+    <div className="teacher-analysis-stack">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <nav className="min-w-0 flex-1" aria-label="学习分析">
+          {compact ? <Select aria-label="分析页面" className="w-full" value={current.value}
+            options={reportPages} onChange={(value) => navigate(value)} /> :
+            <Menu mode="horizontal" selectedKeys={[current.value]} items={reportPages.map(({ path, label, value }) => ({
+              key: value, label: <NavLink end={!path} to={value}>{label}</NavLink>,
+            }))} />}
+        </nav>
+        {headerControls}
+      </div>
+      {questions ? <QuestionActivityPanel workspaceId={workspaceId} classroomId={classroomId}
+        initialPeriod={questionPeriod} onPeriodApplied={applyQuestionPeriod} /> : <>
+        {truncated && <Alert showIcon type="warning" title="分析数据可能不完整" description={completenessMessage} />}
+        {saveState === "error" && <Alert showIcon type="error" title="保存失败" description={saveError || "关注、忽略或备注未能保存，刷新后可能丢失。"}
+          action={<Button onClick={retrySave}>重试</Button>} />}
+        {saveState === "saving" && <span role="status">正在保存关注、忽略和备注…</span>}
+        {saveState === "saved" && <span role="status"><Badge status="success" text="已保存" /></span>}
+        <section aria-label="学习分析筛选条件">
+          <Flex align="center" gap={12} wrap>
+            <Select aria-label="教材/课程" value={selectedCourse} className="min-w-0 flex-1 basis-48" options={choose(courseOptions, "全部教材内容")}
+              onChange={(value) => { setSelectedCourse(value); expireAI(); }} />
+            <Select aria-label="内容范围" value={selectedPoint} className="min-w-0 flex-1 basis-48" options={choose(pointOptions, "全部主题与知识点")}
+              onChange={(value) => { setSelectedPoint(value); expireAI(); }} />
+            <Select aria-label="时间范围" value={analysis.scope.period_days} className="w-32" options={[30, 60, 90].map((value) => ({ value, label: `近 ${value} 天` }))}
+              onChange={(value) => { expireAI(); onPeriodChange?.(value); }} />
+            <Space><Tag>{everyone ? "所有有效用户" : "学生角色"}</Tag>
+              <Typography.Text type="secondary">{analysis.scope.student_count} 名{personLabel} · {analysis.scope.attempt_count} 次作答</Typography.Text>
+            </Space>
+          </Flex>
+        </section>
+        {section === "ai" ? <>
+          <Card title="提问范围">
+            <QuestionQuery period={questionPeriod} onApply={applyQuestionPeriod} submitLabel="应用提问范围" />
+            <div className="mt-3 break-words"><Typography.Text type="secondary">已应用 {questionPeriod.start} 至 {questionPeriod.end}{questionPeriod.search && " · " + questionPeriod.search}</Typography.Text></div>
+          </Card>
+          <AIAnalysisPanel state={aiState} result={aiResult} error={aiError} onGenerate={() => void generate()} analysis={scopedAnalysis} ignored={ignored} focused={focused} onFocus={focus} onIgnore={ignore} />
+        </> : section === "trends" ? <>
+          <Card title="内容掌握趋势">
+            <MasteryTrendChart analysis={scopedAnalysis} />
+          </Card>
+          <Card title="内容问题分布"><ProblemDistributionChart items={scopedAnalysis.problem_distribution} /></Card>
+        </> : <>
+          <section className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-3" aria-label="内容分析结论">
+            <ConclusionCard personLabel={personLabel} label="重点薄弱内容" item={scopedAnalysis.conclusions.weak} tone="error" onView={viewDiagnosis} />
+            <ConclusionCard personLabel={personLabel} label="近期下降内容" item={scopedAnalysis.conclusions.declining} tone="warning" onView={viewDiagnosis} />
+            <ConclusionCard personLabel={personLabel} label="掌握较好内容" item={scopedAnalysis.conclusions.good} tone="success" onView={viewDiagnosis} />
+          </section>
+          <Card styles={{ body: { padding: compact ? 12 : 20 } }}>
+            <Flex wrap align="center" gap={12} className="mb-4">
+              <h2 className="text-xl font-semibold">知识点诊断</h2>
+              <Typography.Text type="secondary">{evidenceDiagnoses.length} 个有证据知识点{insufficientDiagnoses.length ? ` · ${insufficientDiagnoses.length} 个数据不足` : ""}</Typography.Text>
+            </Flex>
+            <Table<LearningAnalysisDiagnosis> rowKey="knowledge_point_id" dataSource={evidenceDiagnoses} pagination={false}
+              tableLayout="fixed" locale={{ emptyText: "暂无足够的练习证据生成诊断。" }}
+              expandable={{
+                showExpandColumn: false,
+                expandedRowKeys: expandedDiagnosis ? [expandedDiagnosis] : [],
+                expandedRowRender: (item) => <DiagnosisDetail item={item} focused={focused.has(item.knowledge_point_id)}
+                  onFocus={() => focus(item.knowledge_point_id)} onIgnore={() => ignore(item.knowledge_point_id)}
+                  note={notes[item.knowledge_point_id] ?? ""} onNote={(value) => handleNote(item.knowledge_point_id, value)} onNoteCommit={commitNotes} />,
+              }}
+              columns={[
+                { title: "知识点", render: (_, item) => <Flex id={`teacher-analysis-diagnosis-${item.knowledge_point_id}`} vertical gap={4}>
+                  <Typography.Text strong>{focused.has(item.knowledge_point_id) && <Flag size={13} className="mr-1 inline" />}{item.knowledge_point_name}</Typography.Text>
+                  <Typography.Text type="secondary">{item.content_name}</Typography.Text>
+                  {compact && <><span>{item.problem_type}</span><span><TrendBadge item={item} /></span></>}
+                </Flex> },
+                { title: "掌握情况", width: compact ? "52%" : "30%", render: (_, item) => <Flex vertical gap={4}>
+                  <div><Typography.Text strong>{rateText(item.mastery_rate)}</Typography.Text> {item.mastery_basis === "exercise" && <Tag title="掌握率按整题归因">整题级</Tag>}</div>
+                  <Typography.Text type="secondary">{item.student_count} 人 · 问题 {item.question_count}</Typography.Text>
+                  <Typography.Text type="secondary">作答 {item.attempt_count} · 正确 {item.correct_count} · 上期 {rateText(item.previous_mastery_rate)}</Typography.Text>
+                  {compact && <div>{toggleButton(item)}</div>}
+                </Flex> },
+                { title: "趋势", hidden: compact, width: "13%", render: (_, item) => <TrendBadge item={item} /> },
+                { title: "问题类型", hidden: compact, render: (_, item) => <Flex vertical gap={4}>
+                  <span>{item.problem_type}</span><Typography.Text type="secondary">样本充足</Typography.Text>
+                </Flex> },
+                { title: "操作", hidden: compact, width: 112, render: (_, item) => toggleButton(item) },
+              ]} />
+            {insufficientDiagnoses.length > 0 && <>
+              <Button className="mt-3" type="text" aria-expanded={showInsufficient} onClick={() => setShowInsufficient(!showInsufficient)}>
+                {showInsufficient ? "收起" : "展开"} {insufficientDiagnoses.length} 个数据不足知识点<ChevronDown size={14} />
+              </Button>
+              {showInsufficient && <div className="mt-2 space-y-2 text-slate-600">
+                {insufficientDiagnoses.map((item) => <p key={item.knowledge_point_id}>{item.content_name} · {item.knowledge_point_name} · 暂无练习证据</p>)}
+              </div>}
+            </>}
+            {ignoredDiagnoses.length > 0 && <>
+              <Button className="mt-3" type="text" aria-expanded={showIgnored} onClick={() => setShowIgnored(!showIgnored)}>
+                {showIgnored ? "收起" : "展开"} {ignoredDiagnoses.length} 个已忽略知识点<ChevronDown size={14} />
+              </Button>
+              {showIgnored && ignoredDiagnoses.map((item) => <Flex key={item.knowledge_point_id} justify="space-between" align="center">
+                <span>{item.content_name} · {item.knowledge_point_name}</span>
+                <Button type="link" onClick={() => ignore(item.knowledge_point_id)}>恢复</Button>
+              </Flex>)}
+            </>}
+          </Card>
+        </>}
+      </>}
+    </div>
+  </ConfigProvider>;
 }
