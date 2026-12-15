@@ -38,7 +38,7 @@ class JailSlot:
             raise RuntimeError("Unbounded slot size or inode count")
 
 
-def _config(rootfs: Path, policy: Path, work: Path, uid: int) -> str:
+def _config(rootfs: Path, policy: Path, work: Path, uid: int, mount_work: Path | None = None) -> str:
     lines = [
         'mode: ONCE', 'cwd: "/workspace"', 'time_limit: 16', 'rlimit_cpu: 15',
         'rlimit_core: 0', 'rlimit_fsize: 1', 'rlimit_nofile: 64',
@@ -61,6 +61,8 @@ def _config(rootfs: Path, policy: Path, work: Path, uid: int) -> str:
         (work / "tmp", "/tmp", True),
         (work / "shm", "/dev/shm", True),
     ):
+        if mount_work is not None and src.parent == work:
+            src = mount_work / src.name
         lines.append(
             f'mount {{ src: {json.dumps(str(src))} dst: "{dst}" is_bind: true mandatory: true '
             f'rw: {str(writable).lower()} nosuid: true nodev: true noexec: {str(dst != "/").lower()} }}'
@@ -97,10 +99,19 @@ def _collect(directory: Path) -> list[dict]:
 
 
 # This trusted helper blocks until the supervisor has placed it in the task cgroup.
-_GATE = """import os, sys
+_GATE = """import ctypes, json, os, sys
 if os.read(0, 1) != b'1':
     sys.exit(125)
-os.execv(sys.argv[1], sys.argv[1:])
+handoff = json.loads(sys.argv[1])
+if handoff is not None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    def checked(result):
+        if result != 0:
+            raise OSError(ctypes.get_errno(), 'Private mount handoff failed')
+    checked(libc.unshare(0x00020000))  # CLONE_NEWNS
+    checked(libc.mount(None, b'/', None, (1 << 14) | (1 << 18), None))  # REC | PRIVATE
+    checked(libc.mount(os.fsencode(handoff[0]), os.fsencode(handoff[1]), None, 4096, None))  # BIND
+os.execv(sys.argv[2], sys.argv[2:])
 """
 
 # The trusted interpreter emits the first byte before opening the student's file.
@@ -145,7 +156,8 @@ class NsJailExecutor:
             raise RuntimeError("No isolated slot available")
         slot = self.available.pop()
         slot.validate()
-        with TemporaryDirectory(dir=slot.root) as directory:
+        with TemporaryDirectory(dir=slot.root) as directory, TemporaryDirectory(dir="/tmp", prefix="nova-handoff-") as handoff:
+            mount_work = Path(handoff)
             work = Path(directory)
             source = body["source"]
             if not isinstance(source, str) or not 0 < len(source) <= 20000:
@@ -163,10 +175,13 @@ class NsJailExecutor:
                 path = work / name
                 path.mkdir(mode=0o700)
                 os.chown(path, slot.uid, slot.uid)
+            # Only this task can search the handoff after the trusted gate binds it.
+            # The outer slot stays launcher-owned 0700 and is never exposed.
+            os.chown(work, slot.uid, slot.uid)
             config = work / "jail.cfg"
-            config.write_text(_config(self.rootfs, self.policy, work, slot.uid))
+            config.write_text(_config(self.rootfs, self.policy, work, slot.uid, mount_work))
             async with task_cgroup(self.cgroups, "python-base") as group:
-                code, reason = await self._run(config, group, emit, stop)
+                code, reason = await self._run(config, group, emit, stop, mount_work=mount_work)
                 peak, kills = group.usage()
                 if kills:
                     reason = "out_of_memory"
@@ -180,9 +195,10 @@ class NsJailExecutor:
         self.available.append(slot)
         return ExecutionOutcome(code, artifacts, reason, peak)
 
-    async def _run(self, config, group, emit, stop):
+    async def _run(self, config, group, emit, stop, *, mount_work=None):
+        handoff = [str(config.parent), str(mount_work)] if mount_work is not None else None
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-I", "-S", "-c", _GATE, str(self.binary), "--config", str(config),
+            sys.executable, "-I", "-S", "-c", _GATE, json.dumps(handoff), str(self.binary), "--config", str(config),
             "--", "/usr/bin/python3", "-I", "-B", "-u", "-c", _BOOT,
             env={}, cwd="/", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

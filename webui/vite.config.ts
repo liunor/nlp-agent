@@ -49,6 +49,9 @@ export default defineConfig(({ mode }) => {
       environment: "happy-dom",
       globals: true,
       setupFiles: ["./src/tests/setup.ts"],
+      // Testing Library allows 10s for async assertions (src/tests/setup.ts).
+      // Leave time for the surrounding interactions before Vitest ends the test.
+      testTimeout: 15_000,
       maxWorkers: 4,
     },
   };
