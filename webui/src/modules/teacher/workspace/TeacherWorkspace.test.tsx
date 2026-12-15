@@ -321,31 +321,73 @@ describe("TeacherWorkspace catalog CRUD", () => {
     expect(await screen.findByRole("heading", { name: "出题蓝图" })).toBeVisible();
   });
 
-  it("edits, disables, creates and deletes knowledge points", async () => {
+  it("edits a topic and saves the updated catalog payload", async () => {
     history.replaceState({}, "", "/teacher/topics"); render(<TeacherWorkspace />);
-    expect(await screen.findByRole("button", { name: "展开主题 Transformer" })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "展开主题 Transformer" }));
-    expect(screen.getByRole("button", { name: "选择知识点 注意力" })).toBeVisible();
+    const expandTopic = await screen.findByRole("button", { name: "展开主题 Transformer" });
+    expect(expandTopic).toBeVisible();
+    fireEvent.click(expandTopic);
     fireEvent.click(screen.getByRole("button", { name: "选择知识点 注意力" }));
     expect(screen.getByDisplayValue("注意力")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "选择主题 Transformer" }));
-    const topicName = screen.getByDisplayValue("Transformer"); fireEvent.change(topicName, { target: { value: "新版 Transformer" } });
-    const topicMenu = screen.getByRole("button", { name: "新版 Transformer目录选项" }).closest("details"); expect(topicMenu).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "新版 Transformer目录选项" }));
+    fireEvent.change(screen.getByDisplayValue("Transformer"), { target: { value: "新版 Transformer" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存教学目录" }));
+    await waitFor(() => expect(updateTeacherCatalog).toHaveBeenCalledWith("default", expect.objectContaining({
+      topics: [expect.objectContaining({
+        name: "新版 Transformer",
+        knowledge_points: [expect.objectContaining({ name: "注意力" })],
+      })],
+    })));
+  });
+
+  it("disables a topic and saves its status", async () => {
+    history.replaceState({}, "", "/teacher/topics"); render(<TeacherWorkspace />);
+    const expandTopic = await screen.findByRole("button", { name: "展开主题 Transformer" });
+    expect(expandTopic).toBeVisible();
+    fireEvent.click(expandTopic);
+    const topicMenu = screen.getByRole("button", { name: "Transformer目录选项" }).closest("details"); expect(topicMenu).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Transformer目录选项" }));
     fireEvent.click(within(topicMenu as HTMLElement).getByRole("button", { name: "停用主题" }));
-    expect(screen.getByRole("button", { name: "新版 Transformer目录选项" })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "新版 Transformer目录选项" }));
+    expect(screen.getByRole("button", { name: "Transformer目录选项" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "保存教学目录" }));
+    await waitFor(() => expect(updateTeacherCatalog).toHaveBeenCalledWith("default", expect.objectContaining({
+      topics: [expect.objectContaining({ name: "Transformer", status: "disabled" })],
+    })));
+  });
+
+  it("adds a knowledge point and saves it in the catalog payload", async () => {
+    history.replaceState({}, "", "/teacher/topics"); render(<TeacherWorkspace />);
+    const expandTopic = await screen.findByRole("button", { name: "展开主题 Transformer" });
+    expect(expandTopic).toBeVisible();
+    fireEvent.click(expandTopic);
+    const topicMenu = screen.getByRole("button", { name: "Transformer目录选项" }).closest("details"); expect(topicMenu).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Transformer目录选项" }));
     fireEvent.click(within(topicMenu as HTMLElement).getByRole("button", { name: "新增知识点" }));
     expect(screen.getByDisplayValue("新知识点")).toBeVisible();
-    const pointMenu = screen.getByRole("button", { name: "新知识点选项" }).closest("details"); expect(pointMenu).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "新知识点选项" }));
-    fireEvent.click(within(pointMenu as HTMLElement).getByRole("button", { name: "删除知识点" }));
-    expect(screen.getByRole("alertdialog", { name: "删除知识点“新知识点”？" })).toBeVisible();
-    expect(screen.getByDisplayValue("新知识点")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
-    expect(screen.queryByDisplayValue("新知识点")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "保存教学目录" }));
-    await waitFor(() => expect(updateTeacherCatalog).toHaveBeenCalledWith("default", expect.objectContaining({ topics: [expect.objectContaining({ name: "新版 Transformer", status: "disabled" })] })));
+    await waitFor(() => expect(updateTeacherCatalog).toHaveBeenCalledWith("default", expect.objectContaining({
+      topics: [expect.objectContaining({
+        name: "Transformer",
+        knowledge_points: [expect.objectContaining({ name: "注意力" }), expect.objectContaining({ name: "新知识点" })],
+      })],
+    })));
+  });
+
+  it("requires confirmation before deleting a knowledge point and saves the removal", async () => {
+    history.replaceState({}, "", "/teacher/topics"); render(<TeacherWorkspace />);
+    const expandTopic = await screen.findByRole("button", { name: "展开主题 Transformer" });
+    expect(expandTopic).toBeVisible();
+    fireEvent.click(expandTopic);
+    const pointMenu = screen.getByRole("button", { name: "注意力选项" }).closest("details"); expect(pointMenu).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "注意力选项" }));
+    fireEvent.click(within(pointMenu as HTMLElement).getByRole("button", { name: "删除知识点" }));
+    expect(screen.getByRole("alertdialog", { name: "删除知识点“注意力”？" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "选择知识点 注意力" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
+    expect(screen.queryByRole("button", { name: "选择知识点 注意力" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "保存教学目录" }));
+    await waitFor(() => expect(updateTeacherCatalog).toHaveBeenCalledWith("default", expect.objectContaining({
+      topics: [expect.objectContaining({ name: "Transformer", knowledge_points: [] })],
+    })));
   });
 
   it("creates, edits status and deletes an exercise blueprint", async () => {
