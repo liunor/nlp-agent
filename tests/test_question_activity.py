@@ -31,6 +31,11 @@ def test_question_details_frequency_scope_dates_and_pagination():
     assert filtered["total"] == 3
     assert read_question_activity(engine, **options,student_id="b")["total"] == 1
     assert read_question_activity(engine, **options,page=2)["items"] != result["items"]
+    single = read_question_activity(engine, **options, question_id="1")
+    assert [row["id"] for row in single["items"]] == ["1"]
+    assert single["total"] == 1
+    for excluded in ("7", "8", "9", "missing"):
+        assert read_question_activity(engine, **options, question_id=excluded)["items"] == []
     options["student_user_ids"] = set()
     empty = read_question_activity(engine, **options)
     assert empty["total"] == empty["frequent_total"] == empty["summary"]["question_count"] == 0

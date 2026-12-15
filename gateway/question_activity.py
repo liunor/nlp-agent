@@ -18,7 +18,7 @@ def validate_question_period(start_date: date, end_date: date) -> None:
         raise ValueError("请选择 1900-01-01 至 2100-12-31 之间的有效时间段")
 
 
-def read_question_activity(engine, *, student_user_ids, start_date, end_date, timezone_name, page=1, frequent_page=1, page_size=10, search="", student_id=None, group_id=None):
+def read_question_activity(engine, *, student_user_ids, start_date, end_date, timezone_name, page=1, frequent_page=1, page_size=10, search="", student_id=None, group_id=None, question_id=None):
     validate_question_period(start_date, end_date)
     offset = utc_offset_for(timezone_name)
     start = datetime.combine(start_date, time.min) - offset
@@ -28,6 +28,9 @@ def read_question_activity(engine, *, student_user_ids, start_date, end_date, ti
     fingerprint = f"SHA2({normalized},256)"
     base = " FROM nlp_turns t JOIN nlp_users u ON u.id=t.user_id WHERE t.user_id IN :users AND t.created_at>=:start AND t.created_at<:end AND TRIM(t.input_text)<>'' AND INSTR(LOWER(t.input_text),:search)>0"
     detail = base + " AND (:student IS NULL OR t.user_id=:student)" + f" AND (:group IS NULL OR {fingerprint}=:group)"
+    if question_id is not None:
+        detail += " AND t.id=:question_id"
+        params["question_id"] = question_id
     def statement(sql):
         return text(sql).bindparams(bindparam("users", expanding=True))
     with engine.connect() as connection:

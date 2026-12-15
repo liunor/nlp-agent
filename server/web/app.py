@@ -4031,6 +4031,7 @@ def create_app(
         page_size: int = Query(default=10, ge=1, le=50),
         search: str = Query(default="", max_length=200),
         student_id: str | None = Query(default=None, max_length=128),
+        question_id: str | None = Query(default=None, min_length=1, max_length=128),
         group_id: str | None = Query(default=None, pattern="^[a-f0-9]{64}$"),
     ):
         if start_date > end_date or (end_date-start_date).days >= 365:
@@ -4043,7 +4044,8 @@ def create_app(
             raise HTTPException(status_code=403, detail="无权查看该用户的提问")
         result = await asyncio.to_thread(gateway.repository.question_activity, student_user_ids=users,
             start_date=start_date, end_date=end_date, timezone_name=settings.NLP_AGENT_ANALYTICS_TIMEZONE,
-            page=page, frequent_page=frequent_page, page_size=page_size, search=search.strip(), student_id=student_id, group_id=group_id)
+            page=page, frequent_page=frequent_page, page_size=page_size, search=search.strip(), student_id=student_id, group_id=group_id,
+            question_id=question_id)
         return {**result, "data_scope": scope}
 
     @app.get("/api/v1/teacher/{resource}", tags=["teacher"])

@@ -18,7 +18,12 @@ the role and workspace membership from MySQL on every request.
 | `/teacher/courses` | Teaching-goal editor and reserved course list |
 | `/teacher/prompts` | Reserved Prompt/course/report template interfaces |
 | `/teacher/questions` | Question statistics and distributions (no raw question rows) |
-| `/teacher/reports` | Topic health and knowledge-point mastery evidence |
+| `/teacher/reports` | Knowledge-point diagnosis and teaching notes |
+| `/teacher/reports/questions` | Browse questions and filter by date, keyword, user or group |
+| `/teacher/reports/questions/:questionId?date=YYYY-MM-DD` | Full question and model response for the specified local date |
+| `/teacher/reports/frequent` | Shared questions with links to original records |
+| `/teacher/reports/trends` | Mastery trends and problem distribution |
+| `/teacher/reports/ai` | Teacher-initiated AI analysis of questions and exercises |
 
 ## API contracts
 
@@ -31,14 +36,16 @@ the role and workspace membership from MySQL on every request.
 | `GET /api/v1/teacher/courses` | Reserved course repository boundary |
 | `GET /api/v1/teacher/prompts` | Reserved template repository boundary |
 | `GET /api/v1/teacher/reports` | Reserved durable-report repository boundary |
+| `GET /api/v1/teacher/questions` | Date-scoped questions and frequencies. Optional `question_id` filters detail rows within the authorized population. |
 
 All query APIs accept `workspace_id`; analytics endpoints also accept `days`.
 The service validates teacher/developer role and workspace access before querying.
 
 ## Evidence-based analysis
 
-The read model aggregates structured learning records and never returns raw
-student question text. It reads the structured learning state already stored on
+The mastery read model aggregates structured learning records. The separate
+question activity endpoint returns raw questions and answers to authorized teachers.
+The mastery calculation uses the learning state stored on
 each turn (`learning_state_json`) plus graded exercise evidence from
 `nlp_learning_evidence`, `nlp_exercise_attempts`, and `nlp_guided_sessions`:
 
@@ -71,9 +78,9 @@ guest 审批通过后，在同一事务中成为 student 并建立班级成员�
 
 `GET /api/v1/teacher/questions` 返回分页的提问原文和多人重复提问统计。接口按当前任教班级的有效学生授权；开发者可选择任一班级、全部班级或 `classroom_id=everyone` 的所有有效账号。原文只在这个已授权接口返回，不改变其他汇总接口。
 
-`start_date`、`end_date` 必填，含起止当天，按配置的统计时区换算 UTC 查询，最长 365 天。`search` 筛选问题内容；`student_id`、`group_id` 仅筛选明细，不改变多人高频表。`page` 和 `frequent_page` 分别分页，`page_size` 默认 10、最大 50。
+`start_date`、`end_date` 必填，含起止当天，按配置的统计时区换算 UTC 查询，最长 365 天。`search` 筛选问题内容；`student_id`、`group_id` 和 `question_id` 仅筛选明细，不改变多人高频表。`page` 和 `frequent_page` 分别分页，`page_size` 默认 10、最大 50。
 
-高频问题仅合并大小写、空白与标点差异，至少涉及两名不同用户，按人数、次数降序排列；不推断不同问法的语义相似性。页面使用固定表单与表格，提问日期筛选与原有练习分析时间筛选分别标识。
+高频问题仅合并大小写、空白与标点差异，至少涉及两名不同用户，按人数、次数降序排列；不推断不同问法的语义相似性。点击代表问题可查看原始提问，点击问题原文可在单题页阅读完整问答。提问日期和关键词可带入 AI 分析，练习时间单独选择。
 
 
 AI 内容分析同时接受提问证据和练习证据。`question_start_date`、`question_end_date`、`question_search` 对应上方提问筛选；原有课程、知识点和练习时间筛选仍用于练习诊断。无主题提问也参与提问解读，但不能据其频次判断掌握率。
