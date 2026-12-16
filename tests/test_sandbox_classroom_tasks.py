@@ -16,6 +16,8 @@ from server.auth.dependencies import get_current_principal, get_database_session
 from server.infrastructure.mysql.models import SandboxClassroomQueueModel, SandboxClassroomTaskModel
 from server.rbac.service import rbac_service
 from server.sandbox.classroom_worker import ClassroomWorker
+from server.sandbox.classroom_tasks import ClassroomQueueFull, ClassroomTaskConflict, ClassroomUnavailable, submit_classroom_task
+from server.sandbox.contracts import SandboxScope
 from server.sandbox.classroom_worker_services import publish_classroom_result
 from server.sandbox.controller import router
 from server.sandbox.runner_client import HttpResidentRunner
@@ -141,8 +143,7 @@ async def test_classroom_start_retry_requires_live_session(expired):
     assert task.status == "cancelling"
 
 
-@pytest.mark.asyncio
-async def test_classroom_task_http_lifecycle():
+def _classroom_engine():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
 
     @event.listens_for(engine.sync_engine, "connect")
@@ -153,6 +154,47 @@ async def test_classroom_task_http_lifecycle():
             )
         )
 
+    return engine
+
+
+@pytest.mark.asyncio
+async def test_submission_queue_boundary_and_active_owner_priority():
+    engine = _classroom_engine()
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(SandboxClassroomQueueModel.__table__.create)
+            await connection.run_sync(SandboxClassroomTaskModel.__table__.create)
+        async with async_sessionmaker(engine).begin() as db:
+            async def submit(owner, key="key", limit=2):
+                scope = SandboxScope(
+                    owner_user_id=owner, workspace_id="classroom", auth_session_id="session",
+                    generation=1, lease_expires_at=datetime.now(UTC) + timedelta(hours=1),
+                )
+                return await submit_classroom_task(
+                    db, scope, source="print(1)", request_key=key, accepting_tasks=True, queue_limit=limit,
+                )
+
+            with pytest.raises(ClassroomUnavailable):
+                await submit("first")
+            db.add(SandboxClassroomQueueModel(id=1))
+            await db.flush()
+            with pytest.raises(ClassroomQueueFull):
+                await submit("first", limit=0)
+            first = await submit("first")
+            second = await submit("second")
+            assert first.id != second.id
+            assert (await submit("first")).id == first.id
+            with pytest.raises(ClassroomTaskConflict):
+                await submit("first", key="other")
+            with pytest.raises(ClassroomQueueFull):
+                await submit("third")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_classroom_task_http_lifecycle():
+    engine = _classroom_engine()
     factory = async_sessionmaker(engine)
     app = FastAPI()
     app.include_router(router)
