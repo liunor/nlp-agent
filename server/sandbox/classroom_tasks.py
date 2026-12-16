@@ -51,7 +51,7 @@ async def submit_classroom_task(
     profile_version: str = "python-base",
     request_key: str,
     accepting_tasks: bool,
-    queue_limit: int = 40,
+    queue_limit: int = 64,
     wait_seconds: int = 60,
 ) -> SandboxClassroomTaskModel:
     task_model = SandboxClassroomTaskModel

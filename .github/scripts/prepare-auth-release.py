@@ -19,6 +19,8 @@ import urllib.request
 
 HOST_CONFIG = Path("/etc/nginx/conf.d/lsnunlp.conf")
 HOST_SHA = "46398d92118a55d1fc58eb70bed12f7d3d049760130d3839483caf424c53140f"
+# Audited test TLS block adds only the private resident Runner snippet include.
+RUNNER_HOST_SHA = "2e25f39c77b3002e77725de541362b118cf073da5e47e4ceaf11d11391fda2cc"
 PROJECTS = {"nova-test": 18765, "nova-prod": 8765}
 LIMIT_DEFAULTS = {"NLP_AGENT_AUTH_MAX_LOGIN_ATTEMPTS": 5, "NLP_AGENT_AUTH_MAX_IP_LOGIN_ATTEMPTS": 100,
                   "NLP_AGENT_AUTH_RATE_WINDOW_S": 900, "NLP_AGENT_AUTH_IP_RATE_WINDOW_S": 900}
@@ -232,7 +234,7 @@ def plan(project, deploy_dir, image, web, edge, network, nginx, host_config, ext
     if workspace:
         require(not deploy_dir.resolve().is_relative_to(Path(workspace).resolve()),
                 "RELEASE_INSIDE_ACTIONS_CHECKOUT")
-    require(sha(host_config) == HOST_SHA, "HOST_PROXY_CHANGED_REAUDIT_REQUIRED")
+    require(sha(host_config) in {HOST_SHA, RUNNER_HOST_SHA}, "HOST_PROXY_CHANGED_REAUDIT_REQUIRED")
     require(re.search(r"(?:127\.0\.0\.1|localhost):" + str(PROJECTS[project]) + r"(?![0-9])",
                       host_config.decode()), "HOST_LOOPBACK_UPSTREAM_MISSING")
     network_name = project + "_default"
