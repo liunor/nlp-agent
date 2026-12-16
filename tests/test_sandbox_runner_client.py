@@ -11,6 +11,22 @@ from server.sandbox.runner_contracts import RunnerAttempt
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["/runners/second", "/runners/second/"])
+async def test_runner_control_path_preserves_prefix_and_authentication(prefix):
+    async def handle(request):
+        assert request.url.path == "/runners/second/v1/runner/health"
+        assert request.headers["Authorization"] == "Bearer " + "a" * 32
+        return httpx.Response(200, json=dict(runner_id="second", runner_epoch="boot", ready=True))
+
+    runner = HttpResidentRunner("https://runner.example" + prefix, "a" * 32,
+                               runner_id="second", runner_epoch="boot", transport=httpx.MockTransport(handle))
+    try:
+        assert await runner.ready()
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
 async def test_resident_runner_https_contract():
     token = "a" * 32
     attempt = RunnerAttempt("task", "attempt", 1, "runner", "boot")

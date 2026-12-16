@@ -5,6 +5,7 @@ from __future__ import annotations
 from base64 import b64decode, b64encode
 from dataclasses import asdict
 from datetime import datetime
+import re
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -66,7 +67,8 @@ def validate_runner_connection(origin: str, token: str, runner_id: str, runner_e
     url = urlsplit(origin)
     if (
         url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
-        or url.path not in {"", "/"} or url.query or url.fragment
+        or (url.path not in {"", "/"} and not re.fullmatch(r"/runners/[A-Za-z0-9_-]{1,64}/?", url.path))
+        or url.query or url.fragment
     ):
         raise ValueError("Classroom Runner URL must be a fixed HTTPS origin.")
     if not 32 <= len(token) <= 2048 or not token.isascii() or any(not 33 <= ord(char) <= 126 for char in token):
@@ -101,7 +103,7 @@ class HttpResidentRunner:
             if attempt.runner_id != self.runner_id or attempt.runner_epoch != self.runner_epoch:
                 raise ValueError("Attempt belongs to a different Runner generation.")
             identity = asdict(attempt)
-        async with self._client.stream("POST", f"/v1/runner/{operation}", json={**identity, **parameters}) as response:
+        async with self._client.stream("POST", f"v1/runner/{operation}", json={**identity, **parameters}) as response:
             missing = allow_missing and response.status_code == 404
             if not missing:
                 response.raise_for_status()
