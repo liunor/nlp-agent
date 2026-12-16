@@ -727,6 +727,34 @@ def create_app(
                 budget=(settings.NLP_AGENT_CLASSROOM_CPU_MILLI, settings.NLP_AGENT_CLASSROOM_MEMORY_MIB,
                         settings.NLP_AGENT_CLASSROOM_PIDS),
             )
+        if settings.NLP_AGENT_CLASSROOM_ADDITIONAL_RUNNERS_FILE.strip():
+            if classroom_worker is None or classroom_runner is None:
+                raise ValueError("Additional Runners require the primary Runner configuration")
+            from server.sandbox.runner_pool import ClassroomRunnerPool
+            entries = json.loads(Path(settings.NLP_AGENT_CLASSROOM_ADDITIONAL_RUNNERS_FILE).read_text())
+            if not isinstance(entries, list) or not 1 <= len(entries) <= 7:
+                raise ValueError("Expected one to seven additional Runner connections")
+            workers, clients = [classroom_worker], [classroom_runner]
+            try:
+                for entry in entries:
+                    if not isinstance(entry, dict) or set(entry) != {"url", "runner_id", "runner_epoch", "token_file"}:
+                        raise ValueError("Invalid additional Runner connection")
+                    token = Path(entry["token_file"]).read_text(encoding="ascii").rstrip("\r\n")
+                    client = HttpResidentRunner(entry["url"], token, runner_id=entry["runner_id"], runner_epoch=entry["runner_epoch"])
+                    clients.append(client)
+                    workers.append(ClassroomWorker(
+                        gateway.authorization_session_factory, client,
+                        runner_id=entry["runner_id"], runner_epoch=entry["runner_epoch"], workspace_id=runner_workspace,
+                        drain=settings.NLP_AGENT_CLASSROOM_DRAIN, slots=settings.NLP_AGENT_CLASSROOM_SLOTS,
+                        profile_version=settings.NLP_AGENT_CLASSROOM_PROFILE,
+                        budget=(settings.NLP_AGENT_CLASSROOM_CPU_MILLI, settings.NLP_AGENT_CLASSROOM_MEMORY_MIB,
+                                settings.NLP_AGENT_CLASSROOM_PIDS),
+                    ))
+                classroom_worker = ClassroomRunnerPool(workers, clients)
+                classroom_runner = classroom_worker
+            except Exception:
+                await asyncio.gather(*(client.close() for client in clients))
+                raise
         classroom_notifications: set[asyncio.Task] = set()
 
         def notify_classroom_task(owner: str, workspace: str, task_id: str) -> None:
