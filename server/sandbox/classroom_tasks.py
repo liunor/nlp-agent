@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -64,10 +64,24 @@ async def submit_classroom_task(
             raise ClassroomInputError("Invalid input filename, size or SHA-256 digest.") from error
         manifest = [(item["path"], item["sha256"]) for item in inputs]
         input_hash = sha256(json.dumps(manifest).encode()).hexdigest()
-    queue_row = await db.get(SandboxClassroomQueueModel, 1, with_for_update=True)
+    # The queue row must still be locked when the request key is new.
+    queue_model = SandboxClassroomQueueModel
+    lookup = (
+        select(queue_model.id, task_model)
+        .select_from(queue_model)
+        .outerjoin(task_model, and_(
+            task_model.owner_user_id == scope.owner_user_id,
+            task_model.workspace_id == scope.workspace_id,
+            task_model.request_key == request_key,
+        ))
+        .where(queue_model.id == 1)
+        .options(defer(task_model.source), defer(task_model.input_snapshot))
+        .with_for_update()
+    )
+    queue_row = (await db.execute(lookup)).one_or_none()
     if queue_row is None:
         raise ClassroomUnavailable("Classroom task storage is unavailable.")
-    existing = await db.scalar(_owned_tasks(scope).where(task_model.request_key == request_key).with_for_update())
+    _, existing = queue_row
     if existing is not None:
         if existing.source_hash != source_hash or existing.input_hash != input_hash:
             raise ClassroomTaskConflict("This request key already identifies another script.")
@@ -81,15 +95,20 @@ async def submit_classroom_task(
         .where(task_model.status == "queued", task_model.wait_until <= now)
         .values(status="expired", active_owner_id=None, source=None, input_snapshot=None)
     )
-    active = await db.scalar(
-        select(task_model.id).where(task_model.active_owner_id == scope.owner_user_id).with_for_update()
+    # Keep both locking reads in one round trip while holding the queue lock.
+    active_task = select(task_model.id).where(task_model.active_owner_id == scope.owner_user_id)
+    # Only the presence of the last allowed queue entry matters.
+    last_slot = (
+        select(task_model.id).where(task_model.status == "queued")
+        .offset(max(0, queue_limit - 1)).limit(1)
     )
+    active, occupied = (await db.execute(select(
+        active_task.with_for_update().scalar_subquery(),
+        last_slot.with_for_update().scalar_subquery(),
+    ))).one()
     if active is not None:
         raise ClassroomTaskConflict("A classroom task is already active.")
-    waiting = await db.scalars(
-        select(task_model.id).where(task_model.status == "queued").limit(queue_limit).with_for_update()
-    )
-    if len(waiting.all()) == queue_limit:
+    if queue_limit == 0 or occupied is not None:
         raise ClassroomQueueFull("The classroom task queue is full.")
 
     task = task_model(
