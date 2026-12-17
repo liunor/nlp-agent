@@ -75,6 +75,7 @@ class ClassroomWorker:
         self._poll_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._capacity = asyncio.Semaphore(slots)
+        self._ack_capacity = asyncio.Semaphore(slots)
         self._released: deque[tuple[float, str]] = deque(maxlen=slots)
         self._failed: set[RunnerAttempt] = set()
         self._inflight: dict[RunnerAttempt, asyncio.Task] = {}
@@ -132,7 +133,7 @@ class ClassroomWorker:
 
     async def _step(self, attempt: RunnerAttempt) -> Exception | None:
         try:
-            async with self._capacity, asyncio.timeout(10):
+            async with asyncio.timeout(10):
                 await self._reconcile(attempt)
             self._failed.discard(attempt)
         except Exception as error:
@@ -276,10 +277,20 @@ class ClassroomWorker:
         return RunnerSnapshot(remote, events, result)
 
     async def _reconcile(self, attempt: RunnerAttempt) -> None:
+        async with self._capacity:
+            needs_ack = await self._sync_attempt(attempt)
+        # Cleanup and the result transaction are complete. Keep the attempt
+        # in flight for retry safety, but let the next job use this slot.
+        if needs_ack:
+            async with self._ack_capacity:
+                await self._acknowledge(attempt)
+
+    async def _sync_attempt(self, attempt: RunnerAttempt) -> bool:
+        """Return whether a durable result needs acknowledgement."""
         async with self.session_factory() as db:
             task = await self._task(db, attempt)
             if task is None:
-                return
+                return False
             ack_pending = task.result_ack_pending
             owner, workspace = task.owner_user_id, task.workspace_id
             profile = task.profile_version
@@ -292,10 +303,9 @@ class ClassroomWorker:
             check = self.authorize_continuation if start_requested else self.authorize
             authorized = state not in ACTIVE_STATES or await check(db, task)
         if ack_pending:
-            await self._acknowledge(attempt)
-            return
+            return True
         if state not in ACTIVE_STATES or deadline is None:
-            return
+            return False
 
         sync_started = perf_counter()
         snapshot = await self._snapshot(attempt, cursor)
@@ -306,7 +316,7 @@ class ClassroomWorker:
             async with self.session_factory.begin() as db:
                 task = await self._task(db, attempt, lock=True)
                 if task is None or task.status not in ACTIVE_STATES:
-                    return
+                    return False
                 if task.status != "cancelling":
                     task.exit_reason = "timed_out"
                     task.status = "cancelling"
@@ -324,7 +334,7 @@ class ClassroomWorker:
                     task.status = "recovering"
             if changed:
                 self._changed(owner, workspace, attempt.task_id)
-            return
+            return False
         elif remote is None or remote.state == "reserved":
             reserving = perf_counter()
             reservation = await self.runner.reserve(
@@ -335,7 +345,7 @@ class ClassroomWorker:
             if prepared is None:
                 await self.runner.cancel(attempt)
                 self._check_soon()
-                return
+                return False
             source, inputs = prepared
             starting = perf_counter()
             await self.runner.start(reservation, source=source, inputs=inputs)
@@ -343,16 +353,16 @@ class ClassroomWorker:
                         attempt.task_id, attempt.attempt_id, (reserving - sync_started) * 1000,
                         (reserved - reserving) * 1000, (starting - reserved) * 1000, (perf_counter() - starting) * 1000)
             self._check_soon()
-            return
+            return False
 
         if remote is None:
-            return
+            return False
         events, result = snapshot.events, snapshot.result
         writing = perf_counter()
         async with self.session_factory.begin() as db:
             task = await self._task(db, attempt, lock=True)
             if task is None or task.status not in ACTIVE_STATES:
-                return
+                return False
             task.output = self._append_events(task.output or {}, events, retain_text=authorized)
             if not authorized:
                 task.status = "cancelling"
@@ -396,9 +406,10 @@ class ClassroomWorker:
         if finalized:
             self._released.append((perf_counter(), attempt.task_id))
             self.wake()
-            await self._acknowledge(attempt)
-        elif changed and (state == "preparing" or len(events) == EVENT_PAGE_SIZE):
+            return True
+        if changed and (state == "preparing" or len(events) == EVENT_PAGE_SIZE):
             self._check_soon()
+        return False
 
     async def _prepare_start(self, attempt: RunnerAttempt) -> tuple[str, tuple[RunnerFile, ...]] | None:
         async with self.session_factory.begin() as db:

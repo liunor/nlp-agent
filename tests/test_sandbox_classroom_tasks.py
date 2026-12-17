@@ -28,6 +28,30 @@ from server.web.database_auth import DatabaseSessionClaims
 
 
 @pytest.mark.asyncio
+async def test_pending_ack_does_not_hold_the_only_execution_slot():
+    worker = ClassroomWorker(MagicMock(), AsyncMock(), runner_id="runner", runner_epoch="boot", slots=1)
+    first, second = [RunnerAttempt(key, key, 1, "runner", "boot") for key in ("first", "second")]
+    acknowledging, release = asyncio.Event(), asyncio.Event()
+
+    async def acknowledge(attempt):
+        assert attempt == first
+        acknowledging.set()
+        await release.wait()
+
+    worker._sync_attempt = AsyncMock(side_effect=[True, False])
+    worker._acknowledge = acknowledge
+    previous = asyncio.create_task(worker._reconcile(first))
+    try:
+        async with asyncio.timeout(1):
+            await acknowledging.wait()
+            await worker._reconcile(second)
+            assert not previous.done()
+    finally:
+        release.set()
+        await previous
+
+
+@pytest.mark.asyncio
 async def test_worker_wake_updates_other_slot_while_one_attempt_is_busy():
     worker = ClassroomWorker(MagicMock(), AsyncMock(), runner_id="runner", runner_epoch="boot")
     slow, fast = [RunnerAttempt(key, key, 1, "runner", "boot") for key in ("slow", "fast")]
