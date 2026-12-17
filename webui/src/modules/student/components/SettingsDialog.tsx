@@ -1,6 +1,6 @@
 import { ToggleRow } from "@/shared/ui/ToggleRow";
 import { SHOW_STUDENT_SCHOOL_BRANDING } from "@/shared/branding";
-import { ArrowRight, BadgeInfo, BookOpenCheck, ChevronDown, ChevronRight, CircleHelp, Clock3, Coins, Database, Gauge, Github, Globe2, Info, MessageSquarePlus, MonitorCog, Moon, Settings2, Sun, Users, X } from "lucide-react";
+import { ArrowRight, BadgeInfo, BookOpenCheck, ChevronDown, ChevronRight, CircleHelp, Clock3, Code2, Coins, Database, Gauge, Github, Globe2, GraduationCap, Info, MessageSquarePlus, MonitorCog, Moon, Settings2, Sun, Users, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 
@@ -37,6 +37,42 @@ const aboutContributionAreas = [
   { id: "design", label: "UI / UX" },
   { id: "testing", label: "测试与评测" },
   { id: "content", label: "NLP 学习内容建设" },
+] as const;
+
+const aboutStudentDevelopers = [
+  { id: "guilin", name: "桂林", initial: "桂", tone: "s1" },
+  { id: "liyongwen", name: "李勇文", initial: "李", tone: "s2" },
+  { id: "wangcheng", name: "王程", initial: "王", tone: "s3" },
+  { id: "suwei", name: "苏伟", initial: "苏", tone: "s4" },
+  { id: "zhouhaoyi", name: "周昊屹", initial: "周", tone: "s5" },
+  { id: "zhengchengpeng", name: "郑程鹏", initial: "郑", tone: "s6" },
+  { id: "yangshuangshuang", name: "杨双霜", initial: "杨", tone: "s7" },
+] as const;
+
+const aboutGuidingTeachers = [
+  { id: "jinpeng", name: "金澎", initial: "金", tone: "t1" },
+  { id: "suning", name: "苏宁", initial: "苏", tone: "t2" },
+  { id: "xulingjiao", name: "许玲娇", initial: "许", tone: "t3" },
+  { id: "chenxingyuan", name: "陈兴元", initial: "陈", tone: "t4" },
+] as const;
+
+const aboutTeamGroups = [
+  {
+    id: "builders",
+    title: "开发学生",
+    badge: "Student Builders",
+    liveDot: true,
+    icon: "code",
+    members: aboutStudentDevelopers,
+  },
+  {
+    id: "advisors",
+    title: "指导教师",
+    badge: "Faculty Advisors",
+    liveDot: false,
+    icon: "advisor",
+    members: aboutGuidingTeachers,
+  },
 ] as const;
 
 const PROJECT_REPOSITORY_URL = "https://github.com/liunor/nlp-agent";
@@ -316,15 +352,52 @@ export function SettingsDialog({ open, settings, learningContext, roles = [], pe
               </SettingGroup>
             </>}
             {section === "about" && <div className="settings-about-page">
-              {SHOW_STUDENT_SCHOOL_BRANDING && <SettingGroup title="项目与团队">
-                <div className="settings-about-team-card">
-                  <div className="settings-about-school"><strong>乐山师范学院</strong><span>人工智能与机器人学院</span></div>
-                  <div className="settings-about-labs">
-                    <article><strong>四川省哲学社会科学重点实验室</strong><span>特殊教育语言智能</span></article>
-                    <article><strong>四川省高校重点实验室</strong><span>互联网自然语言智能处理</span></article>
+              {SHOW_STUDENT_SCHOOL_BRANDING && <>
+                <SettingGroup title="项目与团队">
+                  <div className="settings-about-team-card">
+                    <div className="settings-about-school"><strong>乐山师范学院</strong><span>人工智能与机器人学院</span></div>
+                    <div className="settings-about-labs">
+                      <article><strong>四川省哲学社会科学重点实验室</strong><span>特殊教育语言智能</span></article>
+                      <article><strong>四川省高校重点实验室</strong><span>互联网自然语言智能处理</span></article>
+                    </div>
                   </div>
-                </div>
-              </SettingGroup>}
+                </SettingGroup>
+
+                <SettingGroup
+                  title="核心共创成员"
+                  badge={<span className="settings-about-total-badge">{aboutStudentDevelopers.length + aboutGuidingTeachers.length} 位团队成员</span>}
+                  description="由学生研发团队持续构建与迭代，并在指导教师团队引领下打磨教学与科研体验。"
+                >
+                  <div className="settings-about-aurora-panel">
+                    {aboutTeamGroups.map((group, index) => (
+                      <div key={group.id} className={index > 0 ? "settings-about-contributors-block is-divided" : "settings-about-contributors-block"}>
+                        <div className="settings-about-group-bar">
+                          <div className="settings-about-group-title">
+                            <span className={`settings-about-group-icon is-${group.id}`} aria-hidden="true">
+                              {group.icon === "code" ? <Code2 size={12} /> : <GraduationCap size={12} />}
+                            </span>
+                            <strong>{group.title}</strong>
+                            <span className="settings-about-count">{group.members.length}</span>
+                          </div>
+                          <span className={`settings-about-role-pill is-${group.id}`}>
+                            {group.liveDot && <i className="settings-about-live-dot" aria-hidden="true" />}
+                            {group.badge}
+                          </span>
+                        </div>
+
+                        <ul className="settings-about-member-grid" aria-label={group.title}>
+                          {group.members.map((member) => (
+                            <li key={member.id} className={group.id === "advisors" ? "settings-about-member-card is-teacher" : "settings-about-member-card"}>
+                              <span className={`settings-about-avatar is-${member.tone}`} aria-hidden="true">{member.initial}</span>
+                              <strong className="settings-about-member-name">{member.name}</strong>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                </SettingGroup>
+              </>}
 
               <SettingGroup title="加入我们" description="对 NLP、AI Agent 或软件开发感兴趣？">
                 <p className="settings-about-copy">Nova 仍在持续成长，期待与你一起完善更好的 NLP 学习体验。</p>
@@ -356,6 +429,6 @@ export function SettingsDialog({ open, settings, learningContext, roles = [], pe
 </>;
 }
 
-function SettingGroup({ title, description, children }: { title: string; description?: string; children?: ReactNode }) { return <section className="settings-group"><div><h2>{title}</h2>{description && <p>{description}</p>}</div>{children}</section>; }
+function SettingGroup({ title, badge, description, children }: { title: string; badge?: ReactNode; description?: string; children?: ReactNode }) { return <section className="settings-group"><div>{badge ? <div className="settings-group-heading"><h2>{title}</h2>{badge}</div> : <h2>{title}</h2>}{description && <p>{description}</p>}</div>{children}</section>; }
 
 function ThemeButton({ active, icon, label, onClick }: { active: boolean; icon: ReactNode; label: string; onClick: () => void }) { return <button type="button" className={active ? "active" : ""} onClick={onClick}>{icon}<span>{label}</span></button>; }
