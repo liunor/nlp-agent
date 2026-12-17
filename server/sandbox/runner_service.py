@@ -20,7 +20,7 @@ from .runner_supervisor import RunnerSupervisor
 
 
 logger = logging.getLogger(__name__)
-OPERATIONS = {"health", "reserve", "renew", "start", "status", "cancel", "events", "result", "acknowledge-result"}
+OPERATIONS = {"health", "reserve", "renew", "start", "status", "cancel", "events", "sync", "result", "acknowledge-result"}
 MAX_BODY = 2_000_000
 MAX_REQUESTS_PER_CONNECTION = 100
 
@@ -60,7 +60,7 @@ def validate_request(operation, body):
         ):
             raise ValueError("Invalid input snapshot")
         decode_inputs(inputs)
-    if operation == "events":
+    if operation in {"events", "sync"}:
         if type(body.get("after")) is not int or body["after"] < 0:
             raise ValueError("Invalid event cursor")
         if type(body.get("limit")) is not int or not 1 <= body["limit"] <= 128:
