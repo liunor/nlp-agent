@@ -1,6 +1,7 @@
 """Short database transactions for classroom submissions."""
 
 import json
+from time import perf_counter
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import uuid4
@@ -78,7 +79,11 @@ async def submit_classroom_task(
         .options(defer(task_model.source), defer(task_model.input_snapshot))
         .with_for_update()
     )
+    checkout = perf_counter()
+    await db.connection()
+    lookup_started = perf_counter()
     queue_row = (await db.execute(lookup)).one_or_none()
+    db.info["classroom_submit"] = (checkout, lookup_started, perf_counter())
     if queue_row is None:
         raise ClassroomUnavailable("Classroom task storage is unavailable.")
     _, existing = queue_row

@@ -76,6 +76,9 @@ async def test_staged_classroom_benchmark(monkeypatch, fail_at_eight):
         assert all(stage["passed"] for stage in stages)
         assert len(posted) == 100
         assert logged_in == 40
+        assert len(stages[-1]["waves"]) == 2
+        assert stages[-1]["waves"][0]["completed_per_second"] > 0
+        assert all(row["task_id"] for row in stages[-1]["requests"])
         assert stages[-1]["summary"]["metrics"]["peak_memory_bytes"] == {"samples": 80, "p50": 1024, "p95": 1024}
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from datetime import UTC, datetime
 from time import perf_counter
 from pathlib import Path
@@ -394,6 +395,7 @@ async def create_classroom_task(
     worker = _classroom_worker_for_scope(request, scope)
     accepting_tasks = worker is not None and worker.accepting_tasks
     factory = _sandbox_session_factory(request)
+    started = perf_counter()
     try:
         async with factory.begin() as db:
             task = await submit_classroom_task(
@@ -406,6 +408,14 @@ async def create_classroom_task(
                 accepting_tasks=accepting_tasks,
             )
             response = _classroom_task_response(task)
+            checkout, lookup, locked = db.info["classroom_submit"]
+            committing = perf_counter()
+        finished = perf_counter()
+        logging.getLogger(__name__).info(
+            "classroom submit task=%s checkout_ms=%.2f queue_lookup_ms=%.2f locked_ms=%.2f commit_ms=%.2f total_ms=%.2f",
+            response.task_id, (lookup - checkout) * 1000, (locked - lookup) * 1000,
+            (committing - locked) * 1000, (finished - committing) * 1000, (finished - started) * 1000,
+        )
         # Only wake the local Worker once the queued row is visible to it.
         if response.status == "queued" and (wake := getattr(worker, "wake", None)):
             wake()

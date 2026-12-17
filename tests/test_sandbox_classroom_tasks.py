@@ -193,7 +193,8 @@ async def test_submission_queue_boundary_and_active_owner_priority():
 
 
 @pytest.mark.asyncio
-async def test_classroom_task_http_lifecycle():
+async def test_classroom_task_http_lifecycle(caplog):
+    caplog.set_level("INFO", logger="server.sandbox")
     engine = _classroom_engine()
     factory = async_sessionmaker(engine)
     app = FastAPI()
@@ -246,6 +247,9 @@ async def test_classroom_task_http_lifecycle():
             assert created.status_code == 202
             task = created.json()
             assert task["status"] == "queued"
+            assert f"classroom submit task={task['task_id']}" in caplog.text
+            assert "queue_lookup_ms=" in caplog.text and "commit_ms=" in caplog.text
+            assert "NDI=" not in caplog.text
             assert "source" not in task
             task_url = f"{endpoint}/{task['task_id']}"
             assert (await client.post(endpoint, json={**submission, "request_key": "request-2"})).status_code == 409
