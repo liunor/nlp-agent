@@ -7,7 +7,6 @@ const labels: Record<ClassroomTask["status"], string> = {
   cancelled: "已取消", expired: "等待超时", timed_out: "执行超时",
 };
 const terminal = new Set<ClassroomTask["status"]>(["completed", "failed", "cancelled", "expired", "timed_out"]);
-const pollInterval = 400;
 
 function storedTask(key: string | null) {
   try { return key ? sessionStorage.getItem(key) : null; } catch { return null; }
@@ -41,7 +40,9 @@ async function snapshotFiles(files: File[]) {
   }));
 }
 
-export function useClassroomTask(userId: string | null, workspaceId?: string) {
+export function useClassroomTask(userId: string | null, workspaceId?: string, connected = false) {
+  // Local socket notifications may miss changes committed by another Web replica.
+  const pollInterval = connected ? 2_000 : 400;
   const storageKey = userId ? `nova.classroom.task.${JSON.stringify([userId, workspaceId])}` : null;
   const [taskId, setTaskId] = useState(() => storedTask(storageKey));
   const [task, setTask] = useState<ClassroomTask | null>(null);
@@ -149,7 +150,7 @@ export function useClassroomTask(userId: string | null, workspaceId?: string) {
       window.removeEventListener("classroom.task.refresh", refresh);
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [taskId, finished, storageKey]);
+  }, [taskId, finished, storageKey, pollInterval]);
 
   const busy = submitting || Boolean(taskId && !finished);
 
