@@ -1,4 +1,4 @@
-"""Measure 2, 8 and 40 student submission waves on a test or staging deployment."""
+"""Measure 2, 8, 40 and 50 student submission waves on a test or staging deployment."""
 
 from __future__ import annotations
 

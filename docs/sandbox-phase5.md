@@ -75,14 +75,17 @@ enabling a deployment that publishes artifacts.
 Submission and cancellation wake the local Worker after commit. Reconciliation
 runs concurrently up to the configured slot count, with one in-flight operation
 per attempt in that Worker. Starts trigger an early check after 80 ms. A final
-result commit wakes the queue for the next task. The Worker keeps a 400 ms
+result commit wakes the queue and releases execution capacity before ACK.
+Acknowledgements have a separate concurrency limit equal to the slot count.
+The Worker retains the pending flag until the ACK succeeds and keeps a 400 ms
 fallback interval.
 
 The local WebSocket hub sends `classroom.task.updated` with only `task_id` to
 the owner in the authorized workspace. The student panel refreshes through
 the same authenticated GET on changes and reconnect, coalesces overlapping
-refreshes and retains the 400 ms poll with error backoff. Other Web replicas
-and disconnected sockets rely on polling. The elapsed time shown for a new
+refreshes and polls every two seconds while connected to catch updates
+from other Web replicas. Disconnected sockets fall back to 400 ms polling.
+Both paths back off on errors. The elapsed time shown for a new
 submission includes upload, queueing and delivery to the current page.
 
 For the HTTPS Runner connection, set the following variables on the Web
@@ -319,15 +322,24 @@ validate the service token and generation before processing each operation.
 
 | Operation | Extra request fields | Successful response |
 | --- | --- | --- |
-| `health` | None | `200` with `runner_id`, `runner_epoch` and `ready` |
+| `health` | Optional `supports_sync` | `200` with `runner_id`, `runner_epoch`, `ready` and negotiated `supports_sync` |
 | `reserve` | `profile_version`, `expires_at` | `200` with `token` and `expires_at` |
 | `start` | `reservation_token`, `source`, `inputs` | `204` |
 | `status` | None | `200` with `state` and `cleanup_confirmed`, or `404` if unknown |
 | `renew` | `reservation_token`, `expires_at` | `200` with `token` and `expires_at` |
 | `cancel` | None | `204` |
+| `sync` | `after`, `limit` | `200` with `status`, one page of `events` and nullable `result` |
 | `events` | `after`, `limit` | `200` with an `events` array containing `sequence`, `kind` and optional `content_b64` |
 | `result` | None | `200` with `last_event_sequence`, `exit_code`, `reason`, `artifacts` and optional `peak_memory_bytes`, or `404` while unavailable |
 | `acknowledge-result` | None | `204` |
+
+Use `sync` only when both sides advertise `supports_sync: true` at health
+check time. Otherwise use the separate reads. A missing attempt returns
+a null status, empty events and no result. An HTTP error is not proof
+of a missing attempt. Only the final page after cleanup carries a result.
+The Worker validates contiguous sequences and commits the final event and
+result before sending a separate ACK. Allow the new POST path on each
+Runner proxy before enabling the updated service.
 
 Timestamps include a UTC offset. File entries carry `path`, `sha256` and
 `content_b64`. Return identity-encoded JSON. The Python contract defines valid

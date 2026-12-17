@@ -21,7 +21,7 @@ from server.sandbox.contracts import SandboxScope
 from server.sandbox.classroom_worker_services import publish_classroom_result
 from server.sandbox.controller import router
 from server.sandbox.runner_client import HttpResidentRunner
-from server.sandbox.runner_contracts import RunnerAttempt, RunnerAttemptStatus, RunnerEvent, RunnerFile, RunnerResult
+from server.sandbox.runner_contracts import RunnerAttempt, RunnerAttemptStatus, RunnerEvent, RunnerFile, RunnerResult, RunnerSnapshot
 from tests.load.fake_classroom_runner import FakeClassroomRunner
 from server.sandbox.service import sandbox_lifecycle_service
 from server.web.database_auth import DatabaseSessionClaims
@@ -83,7 +83,8 @@ async def test_worker_wake_updates_other_slot_while_one_attempt_is_busy():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["logout", "expiry", "disabled", "revoke_all", "workspace", "before_publish"])
-async def test_classroom_authorization_across_start_and_publication(monkeypatch, change):
+@pytest.mark.parametrize("aggregate", [False, True])
+async def test_classroom_authorization_across_start_and_publication(monkeypatch, change, aggregate):
     now = datetime.now(UTC).replace(tzinfo=None)
     session = SimpleNamespace(
         user_id="student", workspace_id="classroom", authorization_version=1,
@@ -103,7 +104,9 @@ async def test_classroom_authorization_across_start_and_publication(monkeypatch,
     factory.return_value.__aenter__.return_value = db
     factory.begin.return_value.__aenter__.return_value = db
     runner = AsyncMock()
+    runner.supports_sync = aggregate
     runner.status.return_value = None
+    runner.sync.return_value = RunnerSnapshot(None)
     publish = AsyncMock()
     worker = ClassroomWorker(factory, runner, runner_id="runner", runner_epoch="boot", publish=publish)
     attempt = worker._attempt(task)
@@ -123,6 +126,7 @@ async def test_classroom_authorization_across_start_and_publication(monkeypatch,
 
     runner.status.return_value = RunnerAttemptStatus("running", False)
     runner.events.return_value = (RunnerEvent(1, "started"),)
+    runner.sync.return_value = RunnerSnapshot(runner.status.return_value, runner.events.return_value)
     await worker._reconcile(attempt)
     if change in {"disabled", "revoke_all", "workspace"}:
         runner.cancel.assert_awaited_once_with(attempt)
@@ -136,12 +140,22 @@ async def test_classroom_authorization_across_start_and_publication(monkeypatch,
     runner.status.return_value = RunnerAttemptStatus("finished", True)
     runner.events.return_value = (RunnerEvent(2, "stdout", b"42"),)
     runner.result.return_value = RunnerResult(2, 0, "exited", ())
+    runner.sync.return_value = RunnerSnapshot(
+        runner.status.return_value, runner.events.return_value, runner.result.return_value,
+    )
     await worker._reconcile(attempt)
     if change in {"logout", "expiry"}:
         assert task.status == "completed" and task.output["stdout"] == "42"
     else:
         assert task.status == "cancelled" and task.output is None
     runner.acknowledge_result.assert_awaited_once_with(attempt)
+    if aggregate:
+        runner.status.assert_not_awaited()
+        runner.events.assert_not_awaited()
+        runner.result.assert_not_awaited()
+        assert runner.sync.await_count == 3
+    else:
+        runner.sync.assert_not_awaited()
     runner.start.assert_awaited_once()
 
 

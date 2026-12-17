@@ -18,7 +18,9 @@ from sqlalchemy.orm import defer
 from server.infrastructure.mysql.models import SandboxClassroomQueueModel, SandboxClassroomTaskModel as Task
 
 from .classroom_tasks import _utc_now
-from .runner_contracts import PROFILES, ResidentRunner, RunnerAttempt, RunnerEvent, RunnerFile, RunnerResult, RunnerSnapshot, decode_inputs
+from .runner_contracts import (
+    PROFILES, ResidentRunner, RunnerAttempt, RunnerEvent, RunnerFile, RunnerResult, RunnerSnapshot, decode_inputs,
+)
 from .classroom_worker_services import (
     authorize_classroom_continuation,
     authorize_classroom_task,
@@ -266,16 +268,6 @@ class ClassroomWorker:
             query = query.options(defer(Task.source), defer(Task.input_snapshot))
         return await db.scalar(query.with_for_update() if lock else query)
 
-    async def _snapshot(self, attempt: RunnerAttempt, cursor: int) -> RunnerSnapshot:
-        if getattr(self.runner, "supports_sync", False) is True:
-            return await self.runner.sync(attempt, after=cursor, limit=EVENT_PAGE_SIZE)
-        remote = await self.runner.status(attempt)
-        if remote is None or remote.state == "reserved":
-            return RunnerSnapshot(remote)
-        events = await self.runner.events(attempt, after=cursor, limit=EVENT_PAGE_SIZE)
-        result = await self.runner.result(attempt) if remote.cleanup_confirmed else None
-        return RunnerSnapshot(remote, events, result)
-
     async def _reconcile(self, attempt: RunnerAttempt) -> None:
         async with self._capacity:
             needs_ack = await self._sync_attempt(attempt)
@@ -308,10 +300,19 @@ class ClassroomWorker:
             return False
 
         sync_started = perf_counter()
-        snapshot = await self._snapshot(attempt, cursor)
+        # Cancellation must not depend on a successful output or artifact read.
+        cancelling = not authorized or state == "cancelling"
+        aggregate = getattr(self.runner, "supports_sync", False) is True
+
+        async def read_remote() -> RunnerSnapshot:
+            if aggregate:
+                return await self.runner.sync(attempt, after=cursor, limit=EVENT_PAGE_SIZE)
+            return RunnerSnapshot(await self.runner.status(attempt))
+
+        snapshot = RunnerSnapshot(None) if cancelling else await read_remote()
         remote = snapshot.status
         deadline_reached = deadline <= _utc_now() and (remote is None or not remote.cleanup_confirmed)
-        if deadline_reached and authorized and state != "cancelling":
+        if deadline_reached and not cancelling:
             # Persist the reason before the RPC so a lost cancel response is recoverable.
             async with self.session_factory.begin() as db:
                 task = await self._task(db, attempt, lock=True)
@@ -320,9 +321,9 @@ class ClassroomWorker:
                 if task.status != "cancelling":
                     task.exit_reason = "timed_out"
                     task.status = "cancelling"
-        if not authorized or state == "cancelling" or deadline_reached:
+        if cancelling or deadline_reached:
             await self.runner.cancel(attempt)
-            snapshot = await self._snapshot(attempt, cursor)
+            snapshot = await read_remote()
             remote = snapshot.status
         elif remote is None and start_requested:
             # An earlier start may have run. Keep its budget and identity until
@@ -357,7 +358,11 @@ class ClassroomWorker:
 
         if remote is None:
             return False
-        events, result = snapshot.events, snapshot.result
+        if not aggregate:
+            events = await self.runner.events(attempt, after=cursor, limit=EVENT_PAGE_SIZE)
+            result = await self.runner.result(attempt) if remote.cleanup_confirmed else None
+        else:
+            events, result = snapshot.events, snapshot.result
         writing = perf_counter()
         async with self.session_factory.begin() as db:
             task = await self._task(db, attempt, lock=True)
