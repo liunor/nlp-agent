@@ -172,7 +172,11 @@ class RunnerSupervisor:
         if any(body.get(k) != v for k, v in self.identity.items()):
             return 409, None
         if op == "health":
-            return 200, dict(self.identity, ready=not self.quarantined)
+            health = dict(self.identity, ready=not self.quarantined)
+            # Old clients reject unknown fields in a health response.
+            if body.get("supports_sync") is True:
+                health["supports_sync"] = True
+            return 200, health
         key = body["attempt_id"]
         owner = (body["task_id"], body["claim_epoch"])
         job = self.jobs.get(key)
@@ -206,17 +210,23 @@ class RunnerSupervisor:
             )
             self.save(job)
         if not job:
+            if op == "sync":
+                return 200, dict(status=None, events=[], result=None)
             return 404, None
         if op == "cancel":
             self.stop(job, "cancelled")
             return 204, None
-        if op == "status":
-            return 200, dict(state=job["state"], cleanup_confirmed="finished" in job)
-        if op == "events":
+        if op in {"status", "events", "sync"}:
+            status = dict(state=job["state"], cleanup_confirmed="finished" in job)
+            if op == "status":
+                return 200, status
             after = max(0, body["after"])
-            return 200, dict(
-                events=job["events"][after : after + min(128, max(0, body["limit"]))]
-            )
+            events = job["events"][after : after + min(128, max(0, body["limit"]))]
+            if op == "events":
+                return 200, dict(events=events)
+            # Do not resend artifacts for every page of output.
+            result = job.get("result") if status["cleanup_confirmed"] and after + len(events) == len(job["events"]) else None
+            return 200, dict(status=status, events=events, result=result)
         if op == "result":
             return (200, job["result"]) if "result" in job else (404, None)
         if op == "acknowledge-result" and "finished" in job:

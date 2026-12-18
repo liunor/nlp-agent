@@ -26,15 +26,31 @@ real capacity measurements remain deployment verification items.
 Run the sandbox-specific profile against a provisioned test or staging
 deployment with the Runner configured for the test workspace. Use distinct
 synthetic accounts whose login sessions select that workspace. The command
-starts at two students, then proceeds to eight and forty if the previous
-stage completes. Use `--max-students 2` for a smoke run.
+starts at two students, then proceeds to eight, forty and optionally fifty
+if the previous stage completes. Use `--max-students 2` for a smoke run.
 
 ```powershell
 $env:T07_TEST_PASSWORD = 'a-test-only-password'
 uv run python -m tests.load.classroom_sandbox --base-url https://classroom-test.example --profile tests/load/profiles/t07-50-users.json --max-students 40 --waves 2
 ```
 
-Each wave rotates light, Matplotlib and scikit-learn scripts. Reports include
+For the dual Runner comparison, use `--max-students 50 --waves 1` twice,
+first with `--workload light` and then with `--workload wait1`. Compare
+the 40 and 50 student stages at the same polling interval. Each wave
+reports elapsed seconds, completed tasks per second and latency percentiles.
+The HTTP harness does not exercise browser WebSocket refresh behavior.
+
+Match request `task_id` to `task=` in Web and Runner INFO logs. Use
+`attempt=` to distinguish attempts. The submit timer starts in the handler
+after authentication. Checkout includes connection acquisition and setup.
+Queue lookup includes SQL execution and transport as well as lock waits.
+The lock processing interval ends before transaction commit. Queue wait
+runs from creation to scheduling. Refill measures local result commit to
+the next claim on the same Worker, without identifying a physical slot.
+Execution is measured from the jail start marker to observed process exit.
+Do not add overlapping timers or percentiles across stages.
+
+By default each wave rotates light, Matplotlib and scikit-learn scripts. Reports include
 admissions, rejections, terminal outcomes, P50/P95 by stage and workload,
 sample counts, and any reported task peak memory. The start, output and
 cleanup times measure when the polling client first observes each milestone.

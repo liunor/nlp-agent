@@ -11,12 +11,12 @@ from tests.load import classroom_sandbox as load
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fail_at_eight", [False, True])
-async def test_staged_classroom_benchmark(monkeypatch, fail_at_eight):
+@pytest.mark.parametrize("fail_at_eight,mode", [(False, "mixed"), (True, "mixed"), (False, "light"), (False, "wait1")])
+async def test_staged_classroom_benchmark(monkeypatch, fail_at_eight, mode):
     logged_in = 0
     posted = []
     site_windows = []
-    workloads = {source: (name, marker, artifact) for name, source, marker, artifact in load.WORKLOADS}
+    workloads = {source: (name, marker, artifact) for name, source, marker, artifact in (*load.WORKLOADS, load.WAIT_ONE)}
 
     async def check_target(_client):
         return {"deployment_environment": "test"}
@@ -58,10 +58,16 @@ async def test_staged_classroom_benchmark(monkeypatch, fail_at_eight):
     monkeypatch.setattr(load, "sample_site", sample_site)
     report = await load.benchmark(Namespace(
         base_url="https://classroom-test.example", profile=Path("tests/load/profiles/t07-50-users.json"),
-        max_students=40, waves=2, login_spacing=0, observation_timeout=5, poll_interval=0.4, baseline_seconds=0,
+        max_students=40 if mode == "mixed" else 50, workload=mode, waves=2, login_spacing=0, observation_timeout=5, poll_interval=0.4, baseline_seconds=0,
         endurance_tasks=0, runner_container_id=None,
     ))
     stages = report["stages"]
+    if mode != "mixed":
+        assert [stage["students"] for stage in stages] == [2, 8, 40, 50]
+        assert all(stage["passed"] for stage in stages)
+        assert {name for _, name in posted} == {mode}
+        assert len(stages[-1]["requests"]) == 100
+        return
     assert [stage["students"] for stage in stages] == ([2, 8] if fail_at_eight else [2, 8, 40])
     assert {name for _, name in posted[:4]} == {"light", "plot", "model"}
     assert site_windows == ([0, 0, 4, 4] if fail_at_eight else [0, 0, 4, 4, 20, 20])
@@ -76,6 +82,9 @@ async def test_staged_classroom_benchmark(monkeypatch, fail_at_eight):
         assert all(stage["passed"] for stage in stages)
         assert len(posted) == 100
         assert logged_in == 40
+        assert len(stages[-1]["waves"]) == 2
+        assert stages[-1]["waves"][0]["completed_per_second"] > 0
+        assert all(row["task_id"] for row in stages[-1]["requests"])
         assert stages[-1]["summary"]["metrics"]["peak_memory_bytes"] == {"samples": 80, "p50": 1024, "p95": 1024}
 
 

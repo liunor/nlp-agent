@@ -794,6 +794,7 @@ export function StudentWorkspace({
           </Suspense>
         }
         sandboxSource={sandboxSource?.userId !== undefined && (sandboxSource.userId !== (workspace.authSession?.user_id??null) || sandboxSource.workspaceId !== workspace.workspaceId) ? null : sandboxSource}
+        classroomConnected={statusOnline}
         sandboxExecutionDisabled={workspace.isRunning}
         filesUserId={workspace.authSession?.user_id ?? null}
         filesWorkspaceId={workspace.workspaceId}

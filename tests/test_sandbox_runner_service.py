@@ -97,6 +97,8 @@ async def test_https_protocol_uses_real_client_and_durable_results(tmp_path):
         try:
             assert await client.ready()
             attempt = RunnerAttempt("task", "attempt", 1, **IDENTITY)
+            assert client.supports_sync
+            assert (await client.sync(attempt, after=0, limit=1)).status is None
             reservation = await client.reserve(
                 attempt, profile_version="python-base", expires_at=datetime.now(UTC) + timedelta(seconds=30),
             )
@@ -107,6 +109,13 @@ async def test_https_protocol_uses_real_client_and_durable_results(tmp_path):
             assert (await client.status(attempt)).cleanup_confirmed
             assert (await client.events(attempt, after=1, limit=128))[0].content == "课堂".encode()
             assert (await client.result(attempt)).exit_code == 0
+            first = await client.sync(attempt, after=0, limit=1)
+            assert first.status.cleanup_confirmed and first.events[0].sequence == 1
+            assert first.result is None
+            last = await client.sync(attempt, after=1, limit=1)
+            assert last.events == await client.events(attempt, after=1, limit=1)
+            assert last.result == await client.result(attempt)
+            assert (await client.sync(attempt, after=2, limit=1)).result == last.result
             for _ in range(2):
                 await client.acknowledge_result(attempt)
             assert await client.result(attempt) is None
@@ -141,6 +150,8 @@ async def test_https_refuses_bad_auth_identity_and_request_framing(tmp_path):
 
 
 @pytest.mark.parametrize("operation,changes", [
+    ("sync", {"after": -1, "limit": 1}),
+    ("sync", {"after": 0, "limit": 129}),
     ("events", {"after": -1, "limit": 1}),
     ("events", {"after": 0, "limit": True}),
     ("cancel", {"claim_epoch": True}),

@@ -6,6 +6,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import logging
+from time import perf_counter
 import os
 from pathlib import Path
 import stat
@@ -154,6 +156,7 @@ class NsJailExecutor:
     async def __call__(self, body, emit, stop):
         if not self.available:
             raise RuntimeError("No isolated slot available")
+        timings = {"received": perf_counter()}
         slot = self.available.pop()
         slot.validate()
         with TemporaryDirectory(dir=slot.root) as directory, TemporaryDirectory(dir="/tmp", prefix="nova-handoff-") as handoff:
@@ -181,7 +184,7 @@ class NsJailExecutor:
             config = work / "jail.cfg"
             config.write_text(_config(self.rootfs, self.policy, work, slot.uid, mount_work))
             async with task_cgroup(self.cgroups, "python-base") as group:
-                code, reason = await self._run(config, group, emit, stop, mount_work=mount_work)
+                code, reason = await self._run(config, group, emit, stop, mount_work=mount_work, timings=timings)
                 peak, kills = group.usage()
                 if kills:
                     reason = "out_of_memory"
@@ -193,9 +196,15 @@ class NsJailExecutor:
                         reason = "runner_error"
         slot.validate()
         self.available.append(slot)
+        if "started" in timings and "exited" in timings:
+            logging.getLogger(__name__).info(
+                "classroom execution task=%s attempt=%s launch_ms=%.2f execution_ms=%.2f cleanup_ms=%.2f",
+                body.get("task_id"), body.get("attempt_id"), (timings["started"] - timings["received"]) * 1000,
+                (timings["exited"] - timings["started"]) * 1000, (perf_counter() - timings["exited"]) * 1000,
+            )
         return ExecutionOutcome(code, artifacts, reason, peak)
 
-    async def _run(self, config, group, emit, stop, *, mount_work=None):
+    async def _run(self, config, group, emit, stop, *, mount_work=None, timings=None):
         handoff = [str(config.parent), str(mount_work)] if mount_work is not None else None
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-I", "-S", "-c", _GATE, json.dumps(handoff), str(self.binary), "--config", str(config),
@@ -210,6 +219,8 @@ class NsJailExecutor:
             if kind == "stdout":
                 if await pipe.read(1) != b"1":
                     return
+                if timings is not None:
+                    timings["started"] = perf_counter()
                 emit("started")
                 ready.set()
             else:
@@ -221,6 +232,8 @@ class NsJailExecutor:
             # Process.wait() may wait for pipes still held by descendants.
             while proc.returncode is None:
                 await asyncio.sleep(0.01)
+            if timings is not None:
+                timings["exited"] = perf_counter()
 
         readers = [asyncio.create_task(stream(proc.stdout, "stdout")), asyncio.create_task(stream(proc.stderr, "stderr"))]
         cancelled = asyncio.create_task(stop.wait())
