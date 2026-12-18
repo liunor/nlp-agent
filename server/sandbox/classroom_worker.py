@@ -363,6 +363,12 @@ class ClassroomWorker:
             result = await self.runner.result(attempt) if remote.cleanup_confirmed else None
         else:
             events, result = snapshot.events, snapshot.result
+
+        # Idle polls still check authorization, but need no row lock or write.
+        if (authorized and not deadline_reached and state in {"running", "collecting"}
+                and remote.state == state and not remote.cleanup_confirmed and not events and result is None):
+            return False
+
         writing = perf_counter()
         async with self.session_factory.begin() as db:
             task = await self._task(db, attempt, lock=True)

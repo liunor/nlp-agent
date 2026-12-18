@@ -28,6 +28,30 @@ from server.web.database_auth import DatabaseSessionClaims
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("supports_sync", [False, True])
+async def test_unchanged_running_attempt_checks_auth_without_write_transaction(supports_sync):
+    sessions = MagicMock()
+    runner = AsyncMock()
+    runner.supports_sync = supports_sync
+    runner.status.return_value = RunnerAttemptStatus("running", False)
+    runner.events.return_value = ()
+    runner.sync.return_value = RunnerSnapshot(runner.status.return_value)
+    allow = AsyncMock(return_value=True)
+    worker = ClassroomWorker(sessions, runner, runner_id="runner", runner_epoch="boot", authorize=allow)
+    worker._task = AsyncMock(return_value=SimpleNamespace(
+        result_ack_pending=False, owner_user_id="student", workspace_id="classroom", profile_version="python-base",
+        status="running", attempt_deadline=datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=1),
+        start_requested=True, output={"sequence": 1},
+    ))
+
+    await worker._reconcile(RunnerAttempt("task", "attempt", 1, "runner", "boot"))
+
+    allow.assert_awaited_once()
+    sessions.begin.assert_not_called()
+    runner.acknowledge_result.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_pending_ack_does_not_hold_the_only_execution_slot():
     worker = ClassroomWorker(MagicMock(), AsyncMock(), runner_id="runner", runner_epoch="boot", slots=1)
     first, second = [RunnerAttempt(key, key, 1, "runner", "boot") for key in ("first", "second")]
