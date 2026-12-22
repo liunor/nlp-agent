@@ -1,6 +1,7 @@
 import type { ChatMessage, LearningPreferences, ServerEvent } from "@/shared/types";
 
 import { createRealtimeEventHandler } from "./realtime-reducer";
+import { clearRejectedDrafts, readRejectedDrafts } from "./rejected-drafts";
 
 describe("realtime acknowledgement reconciliation", () => {
   it("requests one network check for a live generic failure and keeps the partial answer", () => {
@@ -54,6 +55,45 @@ describe("realtime acknowledgement reconciliation", () => {
     expect(messages[1].status).toBeUndefined();
     expect(setRequestError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("单次额度限制") }));
     expect(setRequestError.mock.calls[0][0]).not.toHaveProperty("recoverySessionId");
+  });
+
+  it.each([
+    ["turn_conflict", "old"],
+    ["quota_request_limit", undefined],
+    ["internal_error", undefined],
+    ["not_found", "old"],
+  ] as const)("settles a late %s in its original session without disturbing the current one", (code, sessionId) => {
+    const owner = "switch-test";
+    const message: ChatMessage = {
+      id: "request-1:user", turnId: "request-1", role: "user", content: "上个会话的问题", createdAt: "2026-12-08T00:00:00Z",
+    };
+    const pendingDrafts = { current: new Map([["request-1", { sessionId: "old", owner, message }]]) };
+    const pendingRequests = { current: new Map([["request-1", message.id], ["request-2", "request-2:user"]]) };
+    const inFlightTurnIds = { current: new Set(["request-1", "request-2"]) };
+    const setMessages = vi.fn();
+    const setRequestError = vi.fn();
+    const setActiveSessionId = vi.fn();
+    const loadSessions = vi.fn();
+    const handler = createRealtimeEventHandler({
+      socketRef: { current: null }, activeSessionRef: { current: "current" },
+      pendingRequests, pendingDrafts, inFlightTurnIds, setMessages, setActiveSessionId, setRequestError,
+      persistPreferences: vi.fn(), updateSessionMeta: vi.fn(), loadSessions, loadTurns: vi.fn(),
+    });
+    try {
+      handler({ v: "1", type: "command.error", request_id: "request-1", session_id: sessionId,
+        timestamp: new Date().toISOString(), payload: { code } });
+      expect(readRejectedDrafts(owner, "old")).toEqual(code === "not_found" ? [] : [{ ...message, status: "failed" }]);
+      expect(readRejectedDrafts(owner, "current")).toEqual([]);
+      expect(pendingDrafts.current.size).toBe(0);
+      expect([...pendingRequests.current.keys()]).toEqual(["request-2"]);
+      expect([...inFlightTurnIds.current]).toEqual(["request-2"]);
+      expect(loadSessions).toHaveBeenCalledTimes(code === "not_found" ? 1 : 0);
+      expect(setActiveSessionId).not.toHaveBeenCalled();
+      expect(setRequestError).not.toHaveBeenCalled();
+      expect(setMessages).not.toHaveBeenCalled();
+    } finally {
+      clearRejectedDrafts(owner);
+    }
   });
 
   it("keeps live deltas when status changes instead of overwriting them with stale HTTP history", () => {
@@ -114,6 +154,100 @@ describe("realtime acknowledgement reconciliation", () => {
     expect(pendingRequests.current.has("request-1")).toBe(false);
     expect(inFlightTurnIds.current.has("request-1")).toBe(false);
     expect(inFlightTurnIds.current.has("turn-1")).toBe(true);
+    expect(messages).toEqual([]);
+  });
+
+  it.each(["chat.completed", "chat.message.completed", "chat.cancelled", "chat.error"])(
+    "does not reopen or retrack a turn when even the first ACK arrives after %s",
+    (terminal) => {
+      const timestamp = new Date().toISOString();
+      let messages: ChatMessage[] = [
+        { id: "request-1:user", turnId: "request-1", role: "user", content: "问题", createdAt: timestamp },
+        { id: "request-1:assistant", turnId: "request-1", role: "assistant", content: "", status: "accepted", createdAt: timestamp },
+      ];
+      const pendingRequests = { current: new Map([["request-1", "request-1:user"]]) };
+      const inFlightTurnIds = { current: new Set(["request-1"]) };
+      const handler = createRealtimeEventHandler({
+        socketRef: { current: null }, activeSessionRef: { current: "session-1" },
+        pendingRequests, inFlightTurnIds,
+        setMessages: (update) => { messages = typeof update === "function" ? update(messages) : update; },
+        setActiveSessionId: vi.fn(), setRequestError: vi.fn(), persistPreferences: vi.fn(),
+        updateSessionMeta: vi.fn(), loadSessions: vi.fn(), loadTurns: vi.fn(),
+      });
+      const event = (type: string, payload = {}): ServerEvent => ({
+        v: "1", type, turn_id: "turn-1", session_id: "session-1", payload, timestamp,
+      });
+      handler(event("chat.delta", { delta: "正文" }));
+      handler(event("chat.accepted"));
+      // A session stream alone cannot identify the pending local request.
+      expect(messages[1]).toMatchObject({ status: "accepted", turnId: "request-1", content: "" });
+      handler(event(terminal));
+      expect(messages[1].status).toBe("accepted");
+      const ack = { ...event("command.ack", { command: "chat.send", status: "accepted" }), request_id: "request-1" };
+      handler(ack);
+      handler(ack);
+      expect(messages).toHaveLength(2);
+      expect(messages[0].turnId).toBe("turn-1");
+      expect(messages[1]).toMatchObject({
+        content: "正文", turnId: "turn-1",
+        status: terminal === "chat.error" ? "failed" : terminal === "chat.cancelled" ? "cancelled" : "completed",
+      });
+      expect(pendingRequests.current.size).toBe(0);
+      expect(inFlightTurnIds.current.size).toBe(0);
+    },
+  );
+
+  it("uses one history read instead of displaying an incomplete stream if an ACK is delayed too long", () => {
+    const loadTurns = vi.fn(async () => undefined);
+    const setMessages = vi.fn();
+    const handler = createRealtimeEventHandler({
+      socketRef: { current: null }, activeSessionRef: { current: "s" },
+      pendingRequests: { current: new Map([["req", "req:user"]]) },
+      inFlightTurnIds: { current: new Set(["req"]) },
+      setMessages, setActiveSessionId: vi.fn(), setRequestError: vi.fn(), persistPreferences: vi.fn(),
+      updateSessionMeta: vi.fn(), loadSessions: vi.fn(), loadTurns,
+    });
+    const delta: ServerEvent = {
+      v: "1", type: "chat.delta", session_id: "s", turn_id: "turn",
+      timestamp: new Date().toISOString(), payload: { delta: "内容" },
+    };
+    for (let i = 0; i < 200; i++) handler(delta);
+    expect(loadTurns).not.toHaveBeenCalled();
+    expect(setMessages).not.toHaveBeenCalled();
+    const ack = { ...delta, type: "command.ack", request_id: "req", payload: { command: "chat.send" } };
+    handler(ack);
+    handler(ack);
+    expect(loadTurns).toHaveBeenCalledExactlyOnceWith("s");
+    expect(setMessages).toHaveBeenCalledOnce();
+  });
+
+  it("keeps only the restored pair when reconnect history beats the duplicate send ACK", () => {
+    const timestamp = new Date().toISOString();
+    const restored: ChatMessage[] = [
+      { id: "turn:user", turnId: "turn", role: "user", content: "问题", createdAt: timestamp },
+      { id: "turn:assistant", turnId: "turn", role: "assistant", content: "保存的回复", status: "completed", createdAt: timestamp },
+    ];
+    let messages: ChatMessage[] = [
+      ...restored,
+      { id: "req:user", turnId: "req", role: "user", content: "问题", createdAt: timestamp },
+      { id: "req:assistant", turnId: "req", clientRequestId: "req", role: "assistant", content: "", status: "accepted", createdAt: timestamp },
+    ];
+    const inFlightTurnIds = { current: new Set(["req"]) };
+    const loadTurns = vi.fn(async () => undefined);
+    const handler = createRealtimeEventHandler({
+      socketRef: { current: null }, activeSessionRef: { current: "s" },
+      pendingRequests: { current: new Map([["req", "req:user"]]) }, inFlightTurnIds,
+      setMessages: (update) => { messages = typeof update === "function" ? update(messages) : update; },
+      setActiveSessionId: vi.fn(), setRequestError: vi.fn(), persistPreferences: vi.fn(),
+      updateSessionMeta: vi.fn(), loadSessions: vi.fn(), loadTurns,
+    });
+    handler({
+      v: "1", type: "command.ack", session_id: "s", request_id: "req", turn_id: "turn", timestamp,
+      payload: { command: "chat.send", duplicate: true, status: "completed" },
+    });
+    expect(messages).toEqual(restored);
+    expect(loadTurns).toHaveBeenCalledExactlyOnceWith("s");
+    expect(inFlightTurnIds.current.size).toBe(0);
   });
 
   it("keeps a cancelling turn closed against late deltas and completion events", () => {

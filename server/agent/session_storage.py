@@ -361,6 +361,37 @@ class SessionStorageManager:
 
 global_session_storage = SessionStorageManager()
 
+_TRANSCRIPT_BATCH_SIZE = 64
+
+
+def _transcript_rows(session_id: str, messages: List[BaseMessage]) -> list[dict[str, Any]]:
+    """Build a single parent chain across all insert batches before taking write locks."""
+    rows = []
+    parent_id = None
+    for index, message in enumerate(public_transcript_messages(messages)):
+        message_id = str(getattr(message, "id", None) or uuid.uuid4())
+        role = (
+            "assistant" if isinstance(message, AIMessage)
+            else "tool" if isinstance(message, ToolMessage)
+            else "system" if isinstance(message, SystemMessage)
+            else "user"
+        )
+        tool_calls = getattr(message, "tool_calls", None)
+        rows.append({
+            "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session_id}:{message_id}:{index}")),
+            "session_id": session_id,
+            "message_uuid": message_id,
+            "parent_uuid": parent_id,
+            "message_type": message.__class__.__name__,
+            "role": role,
+            "content_json": {"content": message.content},
+            "tool_json": {"tool_calls": tool_calls} if tool_calls else None,
+            "usage_json": getattr(message, "usage_metadata", None),
+        })
+        parent_id = message_id
+    return rows
+
+
 async def record_transcript(
     session_id: str,
     messages: List[BaseMessage],
@@ -369,9 +400,6 @@ async def record_transcript(
     workspace_id: str | None = None,
     turn_id: str | None = None,
 ):
-    """
-    暴露给上层的封装调用：对比当前 Graph 内的 messages 链，提取并附加新消息。
-    """
     """Persist the current transcript snapshot in MySQL; JSONL is legacy-read only."""
     from sqlalchemy import delete, text
     from server.infrastructure.mysql.sync_engine import configured_engine, release_engine
@@ -404,6 +432,14 @@ async def record_transcript(
                 ).first()
                 if owner is None:
                     raise PermissionError("transcript does not belong to the principal")
+                rows = _transcript_rows(session_id, messages)
+                message_size = 0
+                for message in messages:
+                    tool_calls = getattr(message, "tool_calls", None)
+                    usage = getattr(message, "usage_metadata", None)
+                    message_size += len(json.dumps({"content": message.content}, ensure_ascii=False, default=str).encode("utf-8"))
+                    message_size += len(json.dumps(tool_calls, ensure_ascii=False, default=str).encode("utf-8")) if tool_calls else 0
+                    message_size += len(json.dumps(usage, ensure_ascii=False, default=str).encode("utf-8")) if usage else 0
                 from gateway.execution_fence import (
                     LostTurnClaimError,
                     current_turn_write_fence,
@@ -448,13 +484,6 @@ async def record_transcript(
                     ).scalar()
                     or 0
                 )
-                message_size = 0
-                for message in messages:
-                    tool_calls = getattr(message, "tool_calls", None)
-                    usage = getattr(message, "usage_metadata", None)
-                    message_size += len(json.dumps({"content": message.content}, ensure_ascii=False, default=str).encode("utf-8"))
-                    message_size += len(json.dumps(tool_calls, ensure_ascii=False, default=str).encode("utf-8")) if tool_calls else 0
-                    message_size += len(json.dumps(usage, ensure_ascii=False, default=str).encode("utf-8")) if usage else 0
                 reservation = quota.reserve(
                     StorageBucket.CORE,
                     max(0, message_size - old_size) + (256 if message_size else 0),
@@ -462,12 +491,11 @@ async def record_transcript(
                     resource_key=session_id,
                 )
                 connection.execute(delete(ConversationTranscriptModel).where(ConversationTranscriptModel.session_id == session_id))
-                parent_id = None
-                for index, message in enumerate(public_transcript_messages(messages)):
-                    message_id = str(getattr(message, "id", None) or uuid.uuid4())
-                    role = "assistant" if isinstance(message, AIMessage) else "tool" if isinstance(message, ToolMessage) else "system" if isinstance(message, SystemMessage) else "user"
-                    connection.execute(insert(ConversationTranscriptModel).values(id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session_id}:{message_id}:{index}")), session_id=session_id, message_uuid=message_id, parent_uuid=parent_id, message_type=message.__class__.__name__, role=role, content_json={"content": message.content}, tool_json={"tool_calls": getattr(message, "tool_calls", [])} if getattr(message, "tool_calls", None) else None, usage_json=getattr(message, "usage_metadata", None)))
-                    parent_id = message_id
+                # Let PyMySQL batch the parameter sets, including its byte-based
+                # statement splitting. Keep deletion, all batches and quota atomic.
+                statement = insert(ConversationTranscriptModel)
+                for start in range(0, len(rows), _TRANSCRIPT_BATCH_SIZE):
+                    connection.execute(statement, rows[start:start + _TRANSCRIPT_BATCH_SIZE])
                 if reservation is not None:
                     quota.finalize(reservation, reconcile=True)
                 else:

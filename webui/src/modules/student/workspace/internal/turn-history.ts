@@ -102,12 +102,19 @@ export function useTurnHistory({
       const restoredTurnIds = new Set(turns.map((turn) => turn.turn_id));
       const failedDrafts = readRejectedDrafts(draftOwner, sessionId);
       for (const turnId of restoredTurnIds) inFlightTurnIds.current.delete(turnId);
-      setMessages((current) => [
-        ...restored,
-        ...failedDrafts,
-        ...current.filter((message) => inFlightTurnIds.current.has(message.turnId) && !restoredTurnIds.has(message.turnId)
-          && !failedDrafts.some((draft) => draft.id === message.id)),
-      ]);
+      setMessages((current) => {
+        // History may have been read just before a stop or final frame.
+        // An older active status must not put a settled reply back in flight.
+        const settled = new Map(current.filter((m) => m.role === "assistant"
+          && m.status && !["running", "accepted"].includes(m.status)).map((m) => [m.turnId, m]));
+        return [
+          ...restored.map((m) => m.role === "assistant" && (m.status === "running" || m.status === "accepted")
+            ? settled.get(m.turnId) ?? m : m),
+          ...failedDrafts,
+          ...current.filter((message) => inFlightTurnIds.current.has(message.turnId) && !restoredTurnIds.has(message.turnId)
+            && !failedDrafts.some((draft) => draft.id === message.id)),
+        ];
+      });
       const first = turns[0];
       const lastAnswer = [...turns].reverse().find((turn) => turn.final_text)?.final_text;
       if (first) {

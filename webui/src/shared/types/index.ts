@@ -638,6 +638,8 @@ export interface ChatAttachment {
 export interface ChatMessage {
   id: string;
   turnId: string;
+  /** Local identity across the optimistic request → server turn transition. */
+  clientRequestId?: string;
   role: "user" | "assistant";
   content: string;
   reasoning?: string;

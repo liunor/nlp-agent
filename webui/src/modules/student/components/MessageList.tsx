@@ -45,7 +45,7 @@ const AssistantMessage = memo(function AssistantMessage({ message, showReasoning
 
   showReasoning: boolean;
   streamRenderIntervalMs: number;
-  onFollowUp: (text: string) => void;
+  onFollowUp?: (text: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const streaming = ["accepted", "running"].includes(message.status ?? "");
@@ -89,7 +89,7 @@ const AssistantMessage = memo(function AssistantMessage({ message, showReasoning
         {!streaming && message.content && (
           <div className="message-actions">
             <button type="button" onClick={copy}>{copied ? <Check size={15} /> : <Copy size={15} />} {copied ? "已复制" : "复制"}</button>
-            <button type="button" onClick={() => onFollowUp("请换一种更容易理解的方式重新解释。") }><RotateCcw size={15} /> 换种讲法</button>
+            <button type="button" disabled={!onFollowUp} onClick={() => onFollowUp?.("请换一种更容易理解的方式重新解释。") }><RotateCcw size={15} /> 换种讲法</button>
           </div>
         )}
       </div>
@@ -172,7 +172,7 @@ export function MessageList({ messages, loading, showReasoning, streamRenderInte
   loading: boolean;
   showReasoning: boolean;
   streamRenderIntervalMs?: number;
-  onFollowUp: (text: string) => void;
+  onFollowUp?: (text: string) => void;
   onDismissRejected?: (id: string) => void;
 }) {
   const [previewAttachment, setPreviewAttachment] = useState<{ url: string; alt?: string } | null>(null);

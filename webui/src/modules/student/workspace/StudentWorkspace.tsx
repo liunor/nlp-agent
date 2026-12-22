@@ -229,11 +229,13 @@ export function StudentWorkspace({
   );
 
   const [showScrollBtn, setShowScrollBtn] = useState(false);
+  const updateScrollButton = useCallback(() => {
+    const viewport = scrollRef.current;
+    setShowScrollBtn(Boolean(viewport && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 100));
+  }, [scrollRef]);
   const handleScrollWithBtn = () => {
     onScroll();
-    if (!scrollRef.current) return;
-    const { scrollTop, scrollHeight, clientHeight } = scrollRef.current;
-    setShowScrollBtn(scrollHeight - scrollTop - clientHeight > 100);
+    updateScrollButton();
   };
   const scrollToBottom = () => {
     if (scrollRef.current) {
@@ -243,12 +245,7 @@ export function StudentWorkspace({
       });
     }
   };
-  useEffect(() => {
-    if (!workspace.isRunning && scrollRef.current) {
-      const { scrollTop, scrollHeight, clientHeight } = scrollRef.current;
-      setShowScrollBtn(scrollHeight - scrollTop - clientHeight > 150);
-    }
-  }, [workspace.isRunning, scrollRef]);
+  useEffect(updateScrollButton, [updateScrollButton, workspace.activeSessionId, workspace.loadingMessages, hasMessages]);
 
   const setCollapsed = (collapsed: boolean) => {
     setSidebarCollapsed(collapsed);
@@ -494,6 +491,8 @@ export function StudentWorkspace({
   const thinkingSelectionAvailable =
     supportedThinkingLevels.length === 0 ||
     supportedThinkingLevels.includes(workspace.settings.thinking_level);
+  const sendDisabled = workspace.loadingMessages || workspace.selectionPending || !thinkingSelectionAvailable;
+  const canStartTurn = statusOnline && !workspace.isRunning && !sendDisabled;
   const thinkingControl = (
     <ThinkingLevelControl
       modelLabel={selectedProfile?.label ?? workspace.settings.model_profile}
@@ -504,6 +503,19 @@ export function StudentWorkspace({
       onChange={(thinking_level) => void workspace.patchSettings({ thinking_level })}
     />
   );
+  const lastMessage = workspace.lastReply;
+  // Keep a queued question tied to the same reply and learning settings, even
+  // when the server assigns the optimistic message its permanent turn ID.
+  const reply = lastMessage?.role === "assistant" && workspace.activeSessionId && !workspace.loadingMessages
+    ? {
+        key: JSON.stringify([
+          workspace.authSession?.user_id, workspace.workspaceId, workspace.activeSessionId,
+          lastMessage.clientRequestId ?? lastMessage.turnId, learningContext,
+          workspace.settings.model_profile, workspace.settings.thinking_level,
+        ]),
+        status: lastMessage.status,
+      }
+    : undefined;
   const composer = (centered = false) => (
     <Composer
       key={workspace.composerRevision}
@@ -511,8 +523,9 @@ export function StudentWorkspace({
       workspaceId={workspace.workspaceId}
       centered={centered}
       disabled={!statusOnline}
-      sendDisabled={workspace.selectionPending || !thinkingSelectionAvailable}
+      sendDisabled={sendDisabled}
       thinkingControl={thinkingControl}
+      reply={reply}
       running={workspace.isRunning}
       cancelling={workspace.isCancelling}
       onSend={(text, attachments) => void workspace.send(text, attachments)}
@@ -676,7 +689,7 @@ export function StudentWorkspace({
             </button>
           </div>
         </header>
-        {hasMessages ? (
+        {hasMessages && (
           <>
             <div
               className="thread-scroll"
@@ -690,27 +703,28 @@ export function StudentWorkspace({
                 streamRenderIntervalMs={
                   workspace.settings.stream_render_interval_ms
                 }
-                onFollowUp={(text) => void workspace.send(text)}
+                onFollowUp={canStartTurn ? workspace.send : undefined}
                 onDismissRejected={workspace.dismissRejected}
               />
             </div>
             <ScrollToBottom
-              isLoading={workspace.isRunning}
-              isVisible={showScrollBtn || workspace.isRunning}
+              isVisible={showScrollBtn}
               onClick={scrollToBottom}
             />
-
-            {composer()}
           </>
-        ) : (
-          <div className="empty-thread-home">
-            <div>
-              <h1>《自然语言处理》智能体 欢迎您！</h1>
-              <p>从一个 NLP 概念、模型原理或练习问题开始。</p>
-              {composer(true)}
-            </div>
-          </div>
         )}
+        {/* Preserve the same input while history loads or reconnects. */}
+        <div className={hasMessages ? undefined : "empty-thread-home"}>
+          <div>
+            {!hasMessages && (
+              <>
+                <h1>《自然语言处理》智能体 欢迎您！</h1>
+                <p>从一个 NLP 概念、模型原理或练习问题开始。</p>
+              </>
+            )}
+            {composer(!hasMessages)}
+          </div>
+        </div>
       </main>
       <ToolDock
         open={toolDockOpen}
@@ -723,14 +737,14 @@ export function StudentWorkspace({
         onReorderTools={reorderTools}
         onCloseTool={closeTool}
         onActiveToolChange={setActiveTool}
-        onExplainCode={(source) => {
+        onExplainCode={canStartTurn ? (source) => {
           setToolDockOpen(false);
           setToolDockExpanded(false);
           setToolMenuOpen(false);
           void workspace.send(
             "请解释以下 Python 代码：\n\n```python\n" + source + "\n```",
           );
-        }}
+        } : undefined}
         learningPanel={
           <LearningPanel
             open
@@ -740,12 +754,12 @@ export function StudentWorkspace({
             meta={workspace.activeMeta}
             messages={workspace.messages}
             catalog={learningCatalog}
-            onPrompt={(content) => {
+            onPrompt={canStartTurn ? (content) => {
               setToolDockOpen(false);
               setToolDockExpanded(false);
               setToolMenuOpen(false);
               void workspace.send(content);
-            }}
+            } : undefined}
             onMeta={(patch) => {
               if (workspace.activeSessionId)
                 workspace.updateSessionMeta(workspace.activeSessionId, patch);
@@ -756,7 +770,7 @@ export function StudentWorkspace({
           <KnowledgeBookPanel
             workspaceId={workspace.workspaceId}
             onAskNova={
-              statusOnline && !workspace.isRunning ? askNovaFromBook : undefined
+              canStartTurn ? askNovaFromBook : undefined
             }
             onOpenInSandbox={
               statusOnline && !workspace.isRunning
