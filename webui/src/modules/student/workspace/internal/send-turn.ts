@@ -76,6 +76,7 @@ export function useTurnSender({
     const optimisticAssistantMessage: ChatMessage = {
       id: optimisticAssistantId,
       turnId: requestId,
+      clientRequestId: requestId,
       role: "assistant",
       content: "",
       status: "accepted",
@@ -85,7 +86,19 @@ export function useTurnSender({
     setMessages((current) => [...current, optimisticMessage, optimisticAssistantMessage]);
 
     let sessionId = activeSessionRef.current;
-    if (!sessionId) sessionId = await createBackendSession();
+    if (!sessionId) {
+      try {
+        sessionId = await createBackendSession();
+      } catch {
+        inFlightTurnIds.current.delete(requestId);
+        if (pendingRequests.current.delete(requestId)) {
+          setMessages((current) => current
+            .filter((m) => m.id !== optimisticAssistantId)
+            .map((m) => m.id === optimisticId ? { ...m, status: "failed" } : m));
+        }
+        return;
+      }
+    }
     if (!sessionId || !pendingRequests.current.has(requestId) || !canSend()) {
       // The session creation was abandoned by a newer chat (createBackendSession
       // returned null) or the request was cancelled while awaiting; drop it and rollback optimistic message.
@@ -127,16 +140,30 @@ export function useTurnSender({
         ? { ...message, status: "cancelled", completedAt: new Date().toISOString() }
         : message));
     };
-    const fallbackToSocket = () => {
-      socketRef.current?.cancel(running.turnId);
+    const armCancellationTimeout = () => {
       window.setTimeout(() => {
         inFlightTurnIds.current.delete(running.turnId);
-        setMessages((current) => current.map((message) => message.turnId === running.turnId
+        setMessages((current) => current.map((message) => (message.turnId === running.turnId || message.clientRequestId === running.turnId)
           && message.role === "assistant"
           && message.status === "cancelling"
           ? { ...message, status: "interrupted", completedAt: new Date().toISOString() }
           : message));
       }, CANCEL_FALLBACK_SETTLE_MS);
+    };
+    if (running.clientRequestId === running.turnId) {
+      // A local request ID is not a server turn ID. If already transmitted,
+      // the ACK handler forwards the stop to the assigned turn exactly once.
+      if (!pendingDrafts.current.has(running.turnId)) {
+        pendingRequests.current.delete(running.turnId);
+        settleCancelled();
+      } else {
+        armCancellationTimeout();
+      }
+      return;
+    }
+    const fallbackToSocket = () => {
+      socketRef.current?.cancel(running.turnId);
+      armCancellationTimeout();
     };
     void Promise.race([
       api.cancelTurn(running.turnId),
@@ -145,7 +172,7 @@ export function useTurnSender({
       if (turn.status === "cancelled") settleCancelled();
       else fallbackToSocket();
     }).catch(fallbackToSocket);
-  }, [cancelledTurnIds, inFlightTurnIds, messages, setMessages, socketRef]);
+  }, [cancelledTurnIds, inFlightTurnIds, messages, pendingDrafts, pendingRequests, setMessages, socketRef]);
 
   return { send, cancel };
 }

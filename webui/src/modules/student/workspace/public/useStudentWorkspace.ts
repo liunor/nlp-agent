@@ -15,6 +15,11 @@ import { useTurnSender } from "../internal/send-turn";
 import { useTurnHistory } from "../internal/turn-history";
 import { clearRejectedDrafts, removeRejectedDraft } from "../internal/rejected-drafts";
 
+const REPLY_SILENCE_MS = 8_000;
+const FIRST_TEXT_SILENCE_MS = 20_000;
+const STATUS_TIMEOUT_MS = 5_000;
+const MAX_RECHECK_DELAY_MS = 60_000;
+
 export function useStudentWorkspace() {
   const globalAuth = useOptionalAuth();
   const [authRevision, setAuthRevision] = useState(0);
@@ -33,11 +38,12 @@ export function useStudentWorkspace() {
   const { settings, settingsError, selectionPending, selectionSaving, setSelectionPreview, isSelectionReady, initializeSettings, patchSettings, resetSettings, clearSettings } = useSettingsController(settingsAccount);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
+  const [requestError, setRequestError] = useState<RealtimeRequestError | null>(null);
   const handleActiveSessionChange = useCallback((sessionId: string | null) => {
+    setRequestError(null);
     setMessages([]);
     setLoadingMessages(Boolean(sessionId));
   }, []);
-  const [requestError, setRequestError] = useState<RealtimeRequestError | null>(null);
   const clearRequestError = useCallback(() => setRequestError(null), []);
   const handleRequestError = useCallback((message: string) => {
     setRequestError({ code: "session_error", message });
@@ -155,6 +161,7 @@ export function useStudentWorkspace() {
     pendingRequests.current.clear();
     pendingDrafts.current.clear();
     inFlightTurnIds.current.clear();
+    cancelledTurnIds.current.clear();
     let active = true;
     queueMicrotask(() => {
       if (!active) return;
@@ -211,7 +218,11 @@ export function useStudentWorkspace() {
 
   useEffect(() => {
     loadGenerationRef.current += 1;
-    cancelledTurnIds.current.clear();
+    // A stop requested before the send ACK still needs its server turn ID,
+    // even if the student has already opened another conversation.
+    for (const id of cancelledTurnIds.current) {
+      if (!pendingRequests.current.has(id)) cancelledTurnIds.current.delete(id);
+    }
     const freshSession = activeSessionId ? freshSessionIdsRef.current.has(activeSessionId) : false;
     if (!freshSession) setMessages([]);
     setLoadingMessages(Boolean(activeSessionId && !freshSession));
@@ -236,8 +247,10 @@ export function useStudentWorkspace() {
     return () => { active = false; };
   }, [activeSessionId, activeSessionRef, freshSessionIdsRef, loadTurns]);
 
+  const isRunning = messages.some((message) => message.role === "assistant" && ["accepted", "running", "cancelling"].includes(message.status ?? ""));
   const { send, cancel } = useTurnSender({
-    canSend: () => isSelectionReady(settings) && (!(modelProfiles[settings.model_profile]?.supported_levels?.length) || (modelProfiles[settings.model_profile]?.supported_levels ?? []).includes(settings.thinking_level)),
+    canSend: () => !isRunning && !loadingMessages && socketStatus === "connected"
+      && isSelectionReady(settings) && (!(modelProfiles[settings.model_profile]?.supported_levels?.length) || (modelProfiles[settings.model_profile]?.supported_levels ?? []).includes(settings.thinking_level)),
     thinkingSupported: Boolean(modelProfiles[settings.model_profile]?.supported_levels?.length),
     activeSessionRef,
     socketRef,
@@ -256,7 +269,49 @@ export function useStudentWorkspace() {
   });
   const activeMeta = activeSessionId ? preferences.sessions[activeSessionId] ?? {} : {};
   const isCancelling = messages.some((message) => message.role === "assistant" && message.status === "cancelling");
-  const isRunning = messages.some((message) => message.role === "assistant" && ["accepted", "running", "cancelling"].includes(message.status ?? ""));
+
+  // A restored rejected draft can follow the active assistant in history.
+  const lastReply = messages.at(-1)?.role === "assistant" ? messages.at(-1)
+    : [...messages].reverse().find((message) => message.role === "assistant");
+  useEffect(() => {
+    // A live socket can miss both final frames. Check only confirmed IDs,
+    // serially, until a terminal record or fresh socket activity arrives.
+    if (!activeSessionId || loadingMessages || socketStatus !== "connected"
+      || !lastReply || (lastReply.status !== "running" && lastReply.status !== "accepted")
+      || lastReply.turnId === lastReply.clientRequestId) return;
+    const { turnId } = lastReply;
+    let disposed = false;
+    let request: AbortController | undefined;
+    let delay = REPLY_SILENCE_MS;
+    let timer: number;
+    const check = async () => {
+      const controller = new AbortController();
+      request = controller;
+      timer = window.setTimeout(() => controller.abort(), STATUS_TIMEOUT_MS);
+      const turn = await api.getTurn(turnId, controller.signal).catch(() => null);
+      window.clearTimeout(timer);
+      if (disposed || activeSessionRef.current !== activeSessionId || cancelledTurnIds.current.has(turnId)) return;
+      if (turn && (turn.session_id !== activeSessionId || turn.turn_id !== turnId)) return;
+      if (!turn || controller.signal.aborted || turn.status === "accepted" || turn.status === "running") {
+        timer = window.setTimeout(check, delay);
+        delay = Math.min(delay * 2, MAX_RECHECK_DELAY_MS);
+        return;
+      }
+      if (!["completed", "cancelled", "failed", "interrupted"].includes(turn.status)) return;
+      handleEvent({
+        v: "1", session_id: activeSessionId, turn_id: turnId,
+        type: turn.status === "completed" ? "chat.completed" : turn.status === "cancelled" ? "chat.cancelled" : "chat.error",
+        timestamp: turn.completed_at ?? new Date().toISOString(),
+        payload: { status: turn.status, content: turn.final_text, error_kind: turn.error_kind },
+      });
+    };
+    timer = window.setTimeout(check, lastReply.content ? REPLY_SILENCE_MS : FIRST_TEXT_SILENCE_MS);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      request?.abort();
+    };
+  }, [activeSessionId, activeSessionRef, handleEvent, lastReply, loadingMessages, socketStatus]);
 
 const authenticate = useCallback(async (username: string, password: string) => {
   const result = globalAuth
@@ -307,6 +362,7 @@ const authenticate = useCallback(async (username: string, password: string) => {
     setActiveSessionId,
     selectSession,
     messages,
+    lastReply,
     preferences,
     activeMeta,
     settings,

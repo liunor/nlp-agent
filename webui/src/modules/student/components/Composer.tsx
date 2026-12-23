@@ -8,7 +8,7 @@ import { ArrowUp, GraduationCap, Square } from "lucide-react";
 import { useEffect, useState, useRef, type ChangeEvent, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
 
 import { api, uploadAttachment, type StorageFile } from "@/platform/http/api";
-import type { ChatAttachment } from "@/shared/types";
+import type { ChatAttachment, ChatMessageStatus } from "@/shared/types";
 import { createUuid } from "@/shared/utils/uuid";
 
 const prompts = ["用简单语言解释", "举一个实际例子", "逐步推导", "对比两个概念", "出一道练习题", "检查我的答案"];
@@ -40,13 +40,14 @@ function uploadErrorMessage(reason: unknown): string {
   return "上传失败，请检查网络后重试";
 }
 
-export function Composer({ sessionId, workspaceId, disabled, sendDisabled = false, selectionNotice, thinkingControl, running, cancelling = false, centered = false, onSend, onCancel, onEnsureSession, contextControl }: {
+export function Composer({ sessionId, workspaceId, disabled, sendDisabled = false, selectionNotice, thinkingControl, running, reply, cancelling = false, centered = false, onSend, onCancel, onEnsureSession, contextControl }: {
   sessionId?: string | null;
   workspaceId?: string;
   disabled: boolean;
   sendDisabled?: boolean;
   selectionNotice?: string;
   running: boolean;
+  reply?: { key: string; status?: ChatMessageStatus };
   cancelling?: boolean;
   centered?: boolean;
   onSend: (content: string, attachments?: ChatAttachment[]) => void;
@@ -56,6 +57,7 @@ export function Composer({ sessionId, workspaceId, disabled, sendDisabled = fals
   thinkingControl?: ReactNode;
 }) {
   const [content, setContent] = useState("");
+  const [queuedFor, setQueuedFor] = useState<string | null>(null);
   const [spaceOpen, setSpaceOpen] = useState(false);
   const [spaceFiles, setSpaceFiles] = useState<StorageFile[]>([]);
   const [spaceParents, setSpaceParents] = useState<string[]>([]);
@@ -70,6 +72,26 @@ export function Composer({ sessionId, workspaceId, disabled, sendDisabled = fals
   const attachmentsReady = attachments.every((attachment) => attachment.status === "ready" && attachment.ownerSessionId === sessionId);
   const readyAttachments = attachments.filter((attachment) => attachment.status === "ready" && attachment.ownerSessionId === sessionId);
   const canUploadAttachments = !disabled && !running && Boolean(sessionId || onEnsureSession);
+  const queueKey = !disabled && !sendDisabled && !cancelling && !attachments.length && sessionId
+    ? reply?.key ?? null : null;
+  const canQueue = running && queueKey !== null && (reply?.status === "accepted" || reply?.status === "running");
+  const queued = queuedFor !== null && queuedFor === queueKey;
+
+  // The editable draft is the queue. Only a positive completion of its own
+  // reply can release it. A disconnect, cancellation or error leaves the text.
+  useEffect(() => {
+    if (queuedFor === null || (queued && canQueue)) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      setQueuedFor(null);
+      if (queued && !running && reply?.status === "completed" && content.trim()) {
+        onSend(content.trim());
+        setContent("");
+      }
+    });
+    return () => { active = false; };
+  }, [queuedFor, queued, canQueue, running, reply?.status, content, onSend]);
 
   useEffect(() => {
     attachmentsRef.current = attachments;
@@ -88,7 +110,11 @@ export function Composer({ sessionId, workspaceId, disabled, sendDisabled = fals
 
   const sendValue = (value: string) => {
     const trimmed = value.trim();
-    if ((!trimmed && readyAttachments.length === 0) || !attachmentsReady || disabled || sendDisabled || running) return;
+    if ((!trimmed && readyAttachments.length === 0) || !attachmentsReady || disabled || sendDisabled || queued) return;
+    if (running) {
+      if (canQueue) setQueuedFor(queueKey);
+      return;
+    }
     setContent("");
     if (readyAttachments.length > 0) {
       onSend(trimmed, readyAttachments);
@@ -106,9 +132,9 @@ export function Composer({ sessionId, workspaceId, disabled, sendDisabled = fals
     sendValue(existing ? `${existing}\n${prompt}` : prompt);
   };
   const keyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
       event.preventDefault();
-      submit();
+      if (!event.repeat) submit();
     }
   };
   const upload = async (attachment: ComposerAttachment) => {
@@ -289,17 +315,25 @@ export function Composer({ sessionId, workspaceId, disabled, sendDisabled = fals
       )}
       {pasteNotice && <p className="composer-upload-notice" role="alert">{pasteNotice}</p>}
       {selectionNotice && <p className="composer-upload-notice" role="status">{selectionNotice}</p>}
+      {queued && (
+        <div className="composer-queued">
+          <span role="status">已排队，本轮回答结束后自动发送</span>
+          <button type="button" onClick={() => setQueuedFor(null)}>取消排队</button>
+        </div>
+      )}
       <textarea
         value={content}
+        onCompositionStart={() => setQueuedFor(null)}
         onChange={(event) => {
+          setQueuedFor(null);
           setContent(event.target.value);
           if (!sessionId && event.target.value.trim() && onEnsureSession) {
-            void onEnsureSession();
+            void onEnsureSession().catch(() => undefined);
           }
         }}
         onFocus={() => {
           if (!sessionId && onEnsureSession) {
-            void onEnsureSession();
+            void onEnsureSession().catch(() => undefined);
           }
         }}
         onKeyDown={keyDown}
@@ -319,7 +353,19 @@ export function Composer({ sessionId, workspaceId, disabled, sendDisabled = fals
         <span className="composer-brand"><GraduationCap size={15} />Nova · {STUDENT_AGENT_LABEL}</span>
         {thinkingControl}
         {contextControl}
-        {running ? <button className="send-button stop" type="button" onClick={onCancel} disabled={cancelling} aria-label={cancelling ? "停止中" : "停止生成"}><Square size={14} fill="currentColor" /></button> : <button className="send-button" type="button" onClick={submit} disabled={disabled || !attachmentsReady || (!content.trim() && readyAttachments.length === 0)} aria-label="发送"><ArrowUp size={18} /></button>}
+        {running && (
+          <button className="send-button stop" type="button" onClick={() => { setQueuedFor(null); onCancel(); }}
+            disabled={cancelling} aria-label={cancelling ? "停止中" : "停止生成"}>
+            <Square size={14} fill="currentColor" />
+          </button>
+        )}
+        {(!running || (canQueue && content.trim())) && (
+          <button className="send-button" type="button" onClick={submit}
+            disabled={disabled || sendDisabled || queued || !attachmentsReady || (!content.trim() && readyAttachments.length === 0)}
+            aria-label={running ? "排队发送" : "发送"} title={running ? "排队发送" : "发送"}>
+            <ArrowUp size={18} />
+          </button>
+        )}
       </div>
     </div>
     <p className="composer-hint">Nova 也可能犯错，重要结论请结合教材验证</p>

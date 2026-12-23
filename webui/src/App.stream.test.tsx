@@ -18,9 +18,13 @@ const stream = vi.hoisted(() => {
     };
   };
   let onEvent: ((event: Record<string, unknown>) => void) | undefined;
+  let onReconnect: (() => Promise<void>) | undefined;
   let lastRequestId = "";
   let lastModelProfile = "";
   let lastMessage = "";
+  const sent = vi.fn();
+  const getTurn = vi.fn();
+  const listSessions = vi.fn().mockResolvedValue({ items: [] });
   const listTurns = vi.fn().mockResolvedValue({ items: [] });
   const uploadAttachment = vi.fn(async (sessionId: string, file: File) => ({
     file_name: "safe-image.png",
@@ -54,6 +58,9 @@ const stream = vi.hoisted(() => {
     lastRequestId: () => lastRequestId,
     lastModelProfile: () => lastModelProfile,
     lastMessage: () => lastMessage,
+    sent,
+    getTurn,
+    listSessions,
     listTurns,
     uploadAttachment,
     updateSettings,
@@ -63,12 +70,26 @@ const stream = vi.hoisted(() => {
     getLearningBookNavigation,
     getLearningBookPage,
     emit(event: Record<string, unknown>) { onEvent?.(event); },
+    reconnect: () => onReconnect?.(),
     StudentSocket: class {
-      constructor(event: (value: Record<string, unknown>) => void, private readonly onStatus: (status: "connected") => void) { onEvent = event; }
+      constructor(
+        event: (value: Record<string, unknown>) => void,
+        private readonly onStatus: (status: "connected") => void,
+        _options: unknown,
+        reconnect: () => Promise<void>,
+      ) {
+        onEvent = event;
+        onReconnect = reconnect;
+      }
       connect() { this.onStatus("connected"); }
       close() {}
       setSession() {}
-      sendChat(_sessionId: string, content: string, requestId: string, _learningContext?: object, modelProfile?: string) { lastRequestId = requestId; lastModelProfile = modelProfile ?? ""; lastMessage = content; }
+      sendChat(sessionId: string, content: string, requestId: string, _learningContext?: object, modelProfile?: string) {
+        lastRequestId = requestId;
+        lastModelProfile = modelProfile ?? "";
+        lastMessage = content;
+        sent(sessionId, content, requestId);
+      }
       resume() {}
       cancel() {}
     },
@@ -84,7 +105,7 @@ vi.mock("@/platform/http/api", () => ({
   ensureAuth: vi.fn().mockResolvedValue({ user_id: "user", workspace_ids: ["default"], roles: ["student"] }),
   uploadAttachment: stream.uploadAttachment,
   api: {
-    listSessions: vi.fn().mockResolvedValue({ items: [] }),
+    listSessions: stream.listSessions,
     getSettings: vi.fn().mockResolvedValue({
       preferences: { settings: {} },
       runtime: {
@@ -98,6 +119,7 @@ vi.mock("@/platform/http/api", () => ({
     getLearningCatalog: vi.fn().mockResolvedValue({ catalog: { topics: [] } }),
     createSession: vi.fn().mockResolvedValue({ session_id: "session_1", user_id: "user", workspace_id: "default", channel: "web" }),
     listTurns: stream.listTurns,
+    getTurn: stream.getTurn,
     deleteSession: vi.fn(), updateSettings: stream.updateSettings,
     getClassroomMode: vi.fn().mockResolvedValue({ enabled: false, accepting_tasks: false }),
     ensureSandboxLease: stream.ensureSandboxLease,
@@ -132,6 +154,316 @@ import { App } from "./App";
 const event = (type: string, payload: Record<string, unknown> = {}, timestamp = "2026-07-19T00:00:00Z") => ({ v: "1", type, timestamp, session_id: "session_1", turn_id: "turn_1", payload });
 
 describe("student stream rendering", () => {
+  async function startQuestion() {
+    stream.sent.mockClear();
+    render(<App />);
+    fireEvent.change(await screen.findByRole("textbox", { name: "学习问题" }), { target: { value: "你好" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(stream.sent).toHaveBeenCalledOnce());
+    return { ...event("command.ack", { command: "chat.send", status: "accepted" }), request_id: stream.lastRequestId() };
+  }
+
+  async function renderPendingAnswer() {
+    const ack = await startQuestion();
+    act(() => {
+      stream.emit(ack);
+      stream.emit(event("chat.started"));
+      stream.emit(event("chat.delta", { delta: "欢迎开始学习。" }));
+    });
+    await screen.findByText("欢迎开始学习。");
+    return ack;
+  }
+
+  it("keeps a follow-up queued through turn ID assignment and ignores other sessions", async () => {
+    const ack = await startQuestion();
+    const input = screen.getByRole("textbox", { name: "学习问题" });
+    fireEvent.change(input, { target: { value: "下一句" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByRole("button", { name: "取消排队" })).toBeEnabled();
+    act(() => {
+      stream.emit({ ...ack, session_id: "other" });
+      stream.emit({ ...event("chat.completed"), session_id: "other" });
+      stream.emit({ ...event("command.error", { code: "not_found" }), session_id: "other", request_id: "old_subscription" });
+      stream.emit({ ...event("command.error", { code: "turn_conflict" }), session_id: "other", request_id: ack.request_id });
+      stream.emit(event("chat.started"));
+      stream.emit(ack);
+    });
+    expect(screen.getByRole("button", { name: "取消排队" })).toBeEnabled();
+    expect(stream.sent).toHaveBeenCalledOnce();
+    act(() => stream.emit(event("chat.completed", { content: "你好。" })));
+    await waitFor(() => expect(stream.sent).toHaveBeenCalledTimes(2));
+    expect(stream.sent).toHaveBeenLastCalledWith("session_1", "下一句", expect.any(String));
+  });
+
+  it("does not let an unrelated completion in the same session release a queued question before ACK", async () => {
+    const ack = await startQuestion();
+    const input = screen.getByRole("textbox", { name: "学习问题" });
+    fireEvent.change(input, { target: { value: "再讲一遍" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => {
+      stream.emit({ ...event("chat.completed", { content: "另一轮的回复" }), turn_id: "earlier_turn" });
+    });
+    expect(stream.sent).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "取消排队" })).toBeEnabled();
+    act(() => {
+      stream.emit(event("chat.delta", { delta: "当前回答" }));
+      stream.emit(ack);
+    });
+    expect(await screen.findByText("当前回答")).toBeVisible();
+    expect(stream.sent).toHaveBeenCalledOnce();
+    act(() => stream.emit(event("chat.completed", { content: "当前回答" })));
+    await waitFor(() => expect(stream.sent).toHaveBeenCalledTimes(2));
+    expect(stream.sent).toHaveBeenLastCalledWith("session_1", "再讲一遍", expect.any(String));
+  });
+
+  it("unlocks the composer when an early stream event is followed by a rejected send", async () => {
+    const ack = await startQuestion();
+    const input = screen.getByRole("textbox", { name: "学习问题" });
+    fireEvent.change(input, { target: { value: "等会再问" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    act(() => stream.emit(event("chat.started")));
+    await act(async () => {
+      stream.emit({ ...event("command.error", { code: "turn_conflict", message: "已有请求" }), request_id: ack.request_id });
+    });
+    expect(screen.queryByRole("button", { name: "停止生成" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "取消排队" })).toBeNull();
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+    expect(input).toHaveValue("等会再问");
+    expect(stream.sent).toHaveBeenCalledOnce();
+  });
+
+  it.each(["completed", "running", "cancelled", "wrong session", "wrong turn", "unavailable"])(
+    "checks a stalled text stream once and requires a matching completion to send (%s)", async (result) => {
+      await renderPendingAnswer();
+      const input = screen.getByRole("textbox", { name: "学习问题" });
+      fireEvent.change(input, { target: { value: "排队的追问" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      stream.getTurn.mockReset();
+      if (result === "unavailable") stream.getTurn.mockRejectedValueOnce(new Error("offline"));
+      else stream.getTurn.mockResolvedValueOnce({
+        turn_id: result === "wrong turn" ? "other" : "turn_1",
+        session_id: result === "wrong session" ? "other" : "session_1",
+        status: result.startsWith("wrong") ? "completed" : result,
+        final_text: "欢迎开始学习。还有一段。", completed_at: "2026-07-19T00:00:03Z",
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        act(() => stream.emit(event("chat.delta", { delta: "还有" })));
+        await act(async () => { await vi.advanceTimersByTimeAsync(7000); });
+        expect(stream.getTurn).not.toHaveBeenCalled();
+        act(() => stream.emit(event("chat.delta", { delta: "一段。" })));
+        await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+        expect(stream.getTurn).not.toHaveBeenCalled();
+        await act(async () => { await vi.advanceTimersByTimeAsync(6500); });
+        expect(stream.getTurn).toHaveBeenCalledExactlyOnceWith("turn_1", expect.any(AbortSignal));
+        expect(stream.sent).toHaveBeenCalledTimes(result === "completed" ? 2 : 1);
+        if (result !== "completed") expect(input).toHaveValue("排队的追问");
+        if (result === "cancelled") expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+        if (result === "completed") {
+          act(() => stream.emit(event("chat.completed", { content: "欢迎开始学习。还有一段。" })));
+          expect(stream.sent).toHaveBeenCalledTimes(2);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["running", "offline", "timeout"])(
+    "recovers a queued follow-up when the first status check is %s", async (first) => {
+      await renderPendingAnswer();
+      const input = screen.getByRole("textbox", { name: "学习问题" });
+      fireEvent.change(input, { target: { value: "只发一次" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      const record = { session_id: "session_1", turn_id: "turn_1" };
+      stream.getTurn.mockReset();
+      if (first === "running") stream.getTurn.mockResolvedValueOnce({ ...record, status: "running" });
+      if (first === "offline") stream.getTurn.mockRejectedValueOnce(new TypeError("offline"));
+      if (first === "timeout") stream.getTurn.mockImplementationOnce((_id, signal: AbortSignal) =>
+        new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted")))));
+      stream.getTurn.mockResolvedValueOnce({ ...record, status: "completed", final_text: "欢迎开始学习。继续。" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        act(() => stream.emit(event("chat.delta", { delta: "继续。" })));
+        await act(async () => { await vi.advanceTimersByTimeAsync(8100); });
+        expect(stream.getTurn).toHaveBeenCalledOnce();
+        expect(stream.sent).toHaveBeenCalledOnce();
+        expect(input).toHaveValue("只发一次");
+        await act(async () => { await vi.advanceTimersByTimeAsync(14000); });
+        expect(stream.getTurn).toHaveBeenCalledTimes(2);
+        expect(stream.sent).toHaveBeenCalledTimes(2);
+        expect(stream.sent).toHaveBeenLastCalledWith("session_1", "只发一次", expect.any(String));
+        act(() => stream.emit(event("chat.completed", { content: "欢迎开始学习。继续。" })));
+        await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+        expect(stream.getTurn).toHaveBeenCalledTimes(2);
+        expect(stream.sent).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["accepted", "running"])("recovers a confirmed %s turn even when no text arrived", async (status) => {
+    const ack = await startQuestion();
+    stream.getTurn.mockReset().mockResolvedValueOnce({
+      session_id: "session_1", turn_id: "turn_1", status: "completed", final_text: "从服务器恢复的回答。",
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+      expect(stream.getTurn).not.toHaveBeenCalled();
+      act(() => stream.emit({ ...ack, payload: { command: "chat.send", status } }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(20100); });
+      expect(stream.getTurn).toHaveBeenCalledExactlyOnceWith("turn_1", expect.any(AbortSignal));
+      expect(screen.getByText("从服务器恢复的回答。")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "停止生成" })).toBeNull();
+      expect(stream.sent).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps earlier follow-up buttons from sending a duplicate turn or losing a queued draft", async () => {
+    await renderPendingAnswer();
+    act(() => stream.emit(event("chat.completed", { content: "欢迎开始学习。" })));
+    const again = await screen.findByRole("button", { name: "换种讲法" });
+    fireEvent.click(again);
+    await waitFor(() => expect(stream.sent).toHaveBeenCalledTimes(2));
+    const requestId = stream.lastRequestId();
+    const input = screen.getByRole("textbox", { name: "学习问题" });
+    fireEvent.change(input, { target: { value: "后续问题" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(again);
+    expect(stream.sent).toHaveBeenCalledTimes(2);
+    expect(again).toBeDisabled();
+    expect(screen.getByRole("button", { name: "取消排队" })).toBeEnabled();
+    act(() => {
+      stream.emit({ ...event("command.ack", { command: "chat.send" }), request_id: requestId, turn_id: "turn_2" });
+      stream.emit({ ...event("chat.completed", { content: "另一种讲法。" }), turn_id: "turn_2" });
+    });
+    await waitFor(() => expect(stream.sent).toHaveBeenCalledTimes(3));
+    expect(stream.sent).toHaveBeenLastCalledWith("session_1", "后续问题", expect.any(String));
+  });
+
+  it("keeps the same draft in an empty session while reconnecting and restoring history", async () => {
+    stream.listSessions.mockResolvedValueOnce({ items: [{
+      session_id: "session_1", title: "空白对话", title_is_manual: true, workspace_id: "default",
+    }] });
+    stream.listTurns.mockClear();
+    stream.sent.mockClear();
+    render(<App />);
+    const expandSidebar = screen.queryByRole("button", { name: "展开侧栏" })
+      ?? await screen.findByRole("button", { name: "展开侧栏" });
+    fireEvent.click(expandSidebar);
+    fireEvent.click(await screen.findByText("空白对话"));
+    await waitFor(() => expect(stream.listTurns).toHaveBeenCalledWith("session_1"));
+    const input = screen.getByRole("textbox", { name: "学习问题" });
+    fireEvent.change(input, { target: { value: "重连前" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeEnabled());
+    let finishHistory!: (result: { items: [] }) => void;
+    stream.listTurns.mockImplementationOnce(() => new Promise((resolve) => { finishHistory = resolve; }));
+    let reconnection: Promise<void> | undefined;
+    await act(async () => { reconnection = stream.reconnect(); });
+    expect(screen.getByRole("textbox", { name: "学习问题" })).toBe(input);
+    expect(input).toHaveValue("重连前");
+    fireEvent.change(input, { target: { value: "重连前草稿以及刚输入的内容" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(stream.sent).not.toHaveBeenCalled();
+    await act(async () => { finishHistory({ items: [] }); await reconnection; });
+    expect(input).toHaveValue("重连前草稿以及刚输入的内容");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(stream.sent).toHaveBeenCalledExactlyOnceWith("session_1", "重连前草稿以及刚输入的内容", expect.any(String));
+  });
+
+  it("discards a late HTTP confirmation after the student changes chats", async () => {
+    await renderPendingAnswer();
+    const input = screen.getByRole("textbox", { name: "学习问题" });
+    fireEvent.change(input, { target: { value: "只属于原对话" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    let resolveCheck!: (value: unknown) => void;
+    stream.getTurn.mockReset().mockReturnValueOnce(new Promise((resolve) => { resolveCheck = resolve; }));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      act(() => stream.emit(event("chat.delta", { delta: "继续。" })));
+      await act(async () => { await vi.advanceTimersByTimeAsync(8100); });
+      const signal = stream.getTurn.mock.calls[0][1] as AbortSignal;
+      expect(signal.aborted).toBe(false);
+      fireEvent.click(screen.getByRole("button", { name: /新建对话|newChat/ }));
+      expect(signal.aborted).toBe(true);
+      await act(async () => resolveCheck({
+        session_id: "session_1", turn_id: "turn_1", status: "completed", final_text: "原来的回答",
+      }));
+      expect(screen.queryByText("原来的回答")).toBeNull();
+      expect(stream.sent).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not deliver a queued question after the student starts another chat", async () => {
+    await renderPendingAnswer();
+    const input = screen.getByRole("textbox", { name: "学习问题" });
+    fireEvent.change(input, { target: { value: "原对话的问题" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByRole("button", { name: "取消排队" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: /新建对话|newChat/ }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "取消排队" })).toBeNull());
+    await act(async () => stream.emit(event("chat.completed", { content: "旧的回复" })));
+    expect(stream.sent).toHaveBeenCalledOnce();
+    expect(screen.queryByText("旧的回复")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "学习问题" })).toHaveValue("");
+  });
+
+  it.each(["chat.message.completed", "chat.completed"])("queues Enter until %s and sends once across duplicate events", async (end) => {
+    const ack = await renderPendingAnswer();
+    const input = screen.getByRole("textbox", { name: "学习问题" });
+    expect(document.querySelector("button svg.animate-spin.text-blue-500")).toBeNull();
+    expect(screen.queryByRole("button", { name: "回到底部" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "网络正在加载…" })).toBeNull();
+    fireEvent.change(input, { target: { value: "  再举个例子  " } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByRole("button", { name: "取消排队" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "停止生成" })).toBeEnabled();
+    act(() => stream.emit(event("chat.delta", { delta: "还有一句。" })));
+    expect(stream.sent).toHaveBeenCalledOnce();
+    act(() => stream.emit(event(end, { content: "欢迎开始学习。还有一句。" })));
+    await waitFor(() => expect(stream.sent).toHaveBeenCalledTimes(2));
+    expect(stream.sent).toHaveBeenLastCalledWith("session_1", "再举个例子", expect.any(String));
+    expect(stream.lastRequestId()).not.toBe(ack.request_id);
+    expect(input).toHaveValue("");
+    const secondRequest = stream.lastRequestId();
+    act(() => {
+      stream.emit(event("chat.completed", { content: "欢迎开始学习。还有一句。" }));
+      stream.emit(ack);
+      stream.emit({ ...ack, request_id: secondRequest, turn_id: "turn_2" });
+      stream.emit({ ...event("chat.completed", { content: "这是例子。" }), turn_id: "turn_2" });
+      stream.emit(ack);
+    });
+    expect(await screen.findByText("这是例子。")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "停止生成" })).toBeNull();
+    expect(stream.sent).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows a scroll arrow only away from the bottom, and keeps a withdrawn draft", async () => {
+    const ack = await renderPendingAnswer();
+    const thread = document.querySelector(".thread-scroll")!;
+    Object.defineProperties(thread, { scrollHeight: { value: 1000 }, clientHeight: { value: 500 } });
+    fireEvent.scroll(thread, { target: { scrollTop: 50 } });
+    expect(screen.getByRole("button", { name: "回到底部" })).toBeVisible();
+    fireEvent.scroll(thread, { target: { scrollTop: 500 } });
+    expect(screen.queryByRole("button", { name: "回到底部" })).toBeNull();
+    const input = screen.getByRole("textbox", { name: "学习问题" });
+    fireEvent.change(input, { target: { value: "先别发送" } });
+    fireEvent.click(screen.getByRole("button", { name: "排队发送" }));
+    fireEvent.click(screen.getByRole("button", { name: "取消排队" }));
+    act(() => stream.emit(event("chat.completed", { content: "欢迎开始学习。" })));
+    act(() => stream.emit(ack));
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+    expect(input).toHaveValue("先别发送");
+    expect(stream.sent).toHaveBeenCalledOnce();
+  });
+
   it("opens the network spinner for a current failed explanation and preserves the answer", async () => {
     const health = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
     try {
@@ -355,9 +687,11 @@ describe("student stream rendering", () => {
     });
 
     await waitFor(() => expect(screen.getByRole("button", { name: "主对话生成中" })).toBeDisabled());
+    expect(screen.getByRole("button", { name: "解释此代码" })).toBeDisabled();
 
     act(() => stream.emit(event("chat.completed", { content: "完成" })));
     await waitFor(() => expect(screen.getByRole("button", { name: "运行代码" })).not.toBeDisabled());
+    expect(screen.getByRole("button", { name: "解释此代码" })).toBeEnabled();
   });
 
   it("opens lesson Python code in the real sandbox while retaining the book tab", async () => {
@@ -651,10 +985,12 @@ describe("student stream rendering", () => {
   });
 
   it("shows a teaching configuration error returned by the Gateway", async () => {
+    stream.sent.mockClear();
     render(<App />);
     const input = await screen.findByRole("textbox", { name: "学习问题" });
     fireEvent.change(input, { target: { value: "开始练习" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(stream.sent).toHaveBeenCalledOnce());
 
     act(() => stream.emit({ ...event("command.error", { code: "teaching_configuration_error", message: "该主题尚未配置练习蓝图。" }), request_id: stream.lastRequestId() }));
 

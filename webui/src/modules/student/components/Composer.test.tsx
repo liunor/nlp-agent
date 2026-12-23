@@ -97,6 +97,51 @@ describe("Composer", () => {
     expect(onCancel).toHaveBeenCalledOnce();
   });
 
+  it.each(["edit", "stop", "offline", "settings", "other reply", "failed", "cancelled", "interrupted"])(
+    "withdraws a queued message on %s without losing the draft or sending it later",
+    async (reason) => {
+      const onSend = vi.fn();
+      const onCancel = vi.fn();
+      const props = {
+        sessionId: "s", disabled: false, running: true, onSend, onCancel,
+        reply: { key: "reply", status: "running" as const },
+      };
+      const { rerender } = render(<Composer {...props} />);
+      const input = screen.getByLabelText("学习问题");
+      fireEvent.change(input, { target: { value: "追问" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(screen.getByRole("button", { name: "取消排队" })).toBeVisible();
+      if (reason === "edit") fireEvent.change(input, { target: { value: "已修改" } });
+      if (reason === "stop") {
+        fireEvent.click(screen.getByRole("button", { name: "停止生成" }));
+        expect(onCancel).toHaveBeenCalledOnce();
+      }
+      if (reason === "offline") rerender(<Composer {...props} disabled />);
+      if (reason === "settings") rerender(<Composer {...props} sendDisabled />);
+      if (reason === "other reply") rerender(<Composer {...props} reply={{ key: "other", status: "completed" }} running={false} />);
+      if (reason === "failed" || reason === "cancelled" || reason === "interrupted") {
+        rerender(<Composer {...props} reply={{ key: "reply", status: reason }} running={false} />);
+      }
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.queryByRole("button", { name: "取消排队" })).toBeNull();
+      rerender(<Composer {...props} reply={{ key: "reply", status: "completed" }} running={false} />);
+      await act(async () => { await Promise.resolve(); });
+      expect(input).toHaveValue(reason === "edit" ? "已修改" : "追问");
+      expect(onSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not queue a newline, an IME confirmation or a held Enter key", () => {
+    render(<Composer disabled={false} running sessionId="s" reply={{ key: "reply", status: "running" }} onSend={vi.fn()} onCancel={vi.fn()} />);
+    const input = screen.getByLabelText("学习问题");
+    fireEvent.change(input, { target: { value: "下一句" } });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true, keyCode: 229 });
+    fireEvent.keyDown(input, { key: "Enter", repeat: true });
+    expect(screen.queryByRole("button", { name: "取消排队" })).toBeNull();
+    expect(input).toHaveValue("下一句");
+  });
+
   it("enables attachment upload when a session exists or can be created on demand", () => {
     const { rerender } = render(
       <Composer disabled={false} running={false} onSend={vi.fn()} onCancel={vi.fn()} sessionId={null} />

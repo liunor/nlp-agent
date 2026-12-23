@@ -20,6 +20,10 @@ const INTERNAL_ORCHESTRATION_TOOLS = new Set([
   "SnipTool",
 ]);
 
+const TERMINAL_STATUSES = new Set(["cancelled", "completed", "failed", "interrupted"]);
+const TERMINAL_EVENTS = new Set(["chat.completed", "chat.message.completed", "chat.error", "chat.cancelled"]);
+const MAX_EARLY_EVENTS = 128;
+
 const READABLE_TOOL_LABELS: Record<string, { running: string; completed: string }> = {
   academic_search: { running: "正在检索学术文献", completed: "已完成学术文献检索" },
   get_knowledge_book_context: { running: "正在查阅课程知识库", completed: "已查阅课程知识库" },
@@ -198,6 +202,11 @@ export function createRealtimeEventHandler({
   loadSessions,
   loadTurns,
 }: RealtimeHandlerOptions) {
+  // The socket subscribes to the entire session before submitting a turn.
+  // Only the send ACK ties a turn ID to our draft. Never let an unrelated
+  // completion release a follow-up, or an early delta orphan a rejected draft.
+  // null means that we need the persisted history instead of a partial stream.
+  const beforeAck = new Map<string, ServerEvent[] | null>();
   return (rawEvent: ServerEvent) => {
     let event = rawEvent;
     if (!event || typeof event.type !== "string" || !event.type) return;
@@ -213,14 +222,21 @@ export function createRealtimeEventHandler({
     }
     if (event.type === "command.error") {
       const requestId = event.request_id ?? (pendingRequests.current.size === 1 ? pendingRequests.current.keys().next().value : undefined);
+      const draft = requestId ? pendingDrafts?.current.get(requestId) : undefined;
+      if (draft && event.session_id && draft.sessionId !== event.session_id) return;
+      // Settle a late rejection in the original chat, even when the error
+      // omits its session ID. Only the active chat owns the visible UI.
+      const errorSessionId = event.session_id ?? draft?.sessionId;
+      const affectsActiveSession = !errorSessionId || errorSessionId === activeSessionRef.current;
       if (requestId) {
-        const draft = pendingDrafts?.current.get(requestId);
+        beforeAck.delete(requestId);
+        cancelledTurnIds?.current.delete(requestId);
         if (draft && event.payload.code !== "not_found") {
           saveRejectedDraft(draft.owner, draft.sessionId, { ...draft.message, status: "failed" });
         }
         pendingDrafts?.current.delete(requestId);
         const optimisticId = pendingRequests.current.get(requestId);
-        if (optimisticId) setMessages((current) => current
+        if (optimisticId && affectsActiveSession) setMessages((current) => current
           .filter((message) => message.id !== `${requestId}:assistant`)
           .map((message) => message.id === optimisticId
             ? { ...message, status: "failed" }
@@ -230,10 +246,15 @@ export function createRealtimeEventHandler({
       }
       if (event.payload.code === "not_found" && event.session_id) {
         const sessionId = event.session_id;
-        socketRef.current?.setSession(null);
-        pendingRequests.current.clear();
-        inFlightTurnIds.current.clear();
         if (activeSessionRef.current === sessionId) {
+          socketRef.current?.setSession(null);
+          for (const [id, draft] of pendingDrafts?.current ?? []) {
+            if (draft.sessionId !== sessionId) continue;
+            pendingRequests.current.delete(id);
+            pendingDrafts?.current.delete(id);
+            inFlightTurnIds.current.delete(id);
+            beforeAck.delete(id);
+          }
           setActiveSessionId(null);
           setMessages([]);
         }
@@ -245,10 +266,10 @@ export function createRealtimeEventHandler({
         void loadSessions();
         return;
       }
+      if (!affectsActiveSession) return;
       const code = typeof event.payload.code === "string" && event.payload.code.trim() ? event.payload.code : "request_failed";
       const message = typeof event.payload.message === "string" && event.payload.message.trim() ? event.payload.message : "";
       const recover = code === "internal_error" || code === "gateway_unavailable" || (code === "request_failed" && !message);
-      if (recover && event.session_id && event.session_id !== activeSessionRef.current) return;
       setRequestError({
         code,
         message: userRequestErrorMessage(code) ?? (message || "请求未能提交，请稍后重试。"),
@@ -258,52 +279,92 @@ export function createRealtimeEventHandler({
     }
     if (["session.created", "session.deleted", "session.updated"].includes(event.type)) void loadSessions();
     if (event.type === "command.ack") {
-      const requestId = event.request_id ?? (pendingRequests.current.size === 1 ? pendingRequests.current.keys().next().value : undefined);
-      if (requestId) {
-        pendingDrafts?.current.delete(requestId);
-        const optimisticId = pendingRequests.current.get(requestId);
-        if (optimisticId) {
-          if (event.turn_id) { inFlightTurnIds.current.delete(requestId); inFlightTurnIds.current.add(event.turn_id); }
-          setMessages((current) => current.map((message) => {
-            if (message.id === optimisticId) return { ...message, turnId: event.turn_id ?? message.turnId };
-            if (message.id === `${requestId}:assistant`) return { ...message, id: `${event.turn_id}:assistant`, turnId: event.turn_id ?? message.turnId };
-            return message;
-          }));
-          pendingRequests.current.delete(requestId);
-        }
+      const turnId = event.turn_id;
+      if (!turnId || (event.payload.command && event.payload.command !== "chat.send")) return;
+      // Only an outstanding send can be acknowledged. A replayed ACK must
+      // never create a new assistant or reopen a finished turn.
+      const requestId = event.request_id ?? (!event.payload.command && pendingRequests.current.size === 1
+        ? pendingRequests.current.keys().next().value : undefined);
+      if (!requestId) return;
+      const optimisticId = pendingRequests.current.get(requestId);
+      if (!optimisticId) return;
+      const sessionId = pendingDrafts?.current.get(requestId)?.sessionId;
+      if (sessionId && event.session_id && sessionId !== event.session_id) return;
+      pendingDrafts?.current.delete(requestId);
+      pendingRequests.current.delete(requestId);
+      inFlightTurnIds.current.delete(requestId);
+      const buffered = beforeAck.get(requestId);
+      beforeAck.delete(requestId);
+      const early = buffered?.filter((frame) => frame.turn_id === turnId && frame.session_id === (event.session_id ?? sessionId));
+      const hasFinalFrame = early?.some((frame) => TERMINAL_EVENTS.has(frame.type));
+      const finished = typeof event.payload.status === "string" && TERMINAL_STATUSES.has(event.payload.status);
+      if (cancelledTurnIds?.current.delete(requestId)) {
+        cancelledTurnIds.current.add(turnId);
+        if (!finished && !hasFinalFrame) socketRef.current?.cancel(turnId);
+      } else if (!finished) {
+        inFlightTurnIds.current.add(turnId);
       }
-      if (event.payload.command === "chat.send" && event.turn_id) {
-        const status = typeof event.payload.status === "string" ? event.payload.status : "accepted";
-        const queuePosition = typeof event.payload.queue_position === "number" ? event.payload.queue_position : undefined;
-        const waitedS = typeof event.payload.waited_s === "number" ? event.payload.waited_s : undefined;
-        setMessages((current) => {
-          const id = `${event.turn_id}:assistant`;
-          const existing = current.findIndex((message) => message.id === id);
-          if (existing >= 0) {
-            return current.map((message) => message.id === id
-              ? { ...message, status: status as ChatMessage["status"], queuePosition, queueWaitedS: waitedS, queueObservedAt: event.timestamp }
-              : message);
-          }
-          return [...current, {
-            id,
-            turnId: event.turn_id!,
-            role: "assistant",
-            content: "",
-            status: status as ChatMessage["status"],
-            queuePosition,
-            queueWaitedS: waitedS,
+      if ((event.session_id ?? sessionId) !== activeSessionRef.current) return;
+
+      setMessages((current) => {
+        // Reconnect may have restored the server pair alongside the local
+        // request. Only the ACK can tell us which pending pair it replaces.
+        if (requestId !== turnId && current.some((m) => m.id === `${turnId}:user`)) {
+          return current.filter((m) => m.id !== optimisticId && m.id !== `${requestId}:assistant`);
+        }
+        return current.map((message) => {
+          if (message.id === optimisticId) return { ...message, turnId };
+          if (message.id !== `${requestId}:assistant` && message.id !== `${turnId}:assistant`) return message;
+          const bound = { ...message, id: `${turnId}:assistant`, turnId };
+          // Stopping while the ACK is pending must not reopen this reply.
+          if (message.status !== "accepted") return bound;
+          return {
+            ...bound,
+            status: event.payload.status === "running" ? "running" : "accepted",
+            queuePosition: typeof event.payload.queue_position === "number" ? event.payload.queue_position : message.queuePosition,
+            queueWaitedS: typeof event.payload.waited_s === "number" ? event.payload.waited_s : message.queueWaitedS,
             queueObservedAt: event.timestamp,
-            activities: [],
-            createdAt: event.timestamp,
-          }];
+          };
+        });
+      });
+      const confirmedSession = event.session_id ?? sessionId;
+      early?.forEach(applyStream);
+      // On reconnect a duplicate send can already be terminal without any
+      // replayable final frame. Recover the saved answer, not an empty ACK.
+      if (confirmedSession && (buffered === null || (finished && !hasFinalFrame))) {
+        void loadTurns(confirmedSession).catch(() => {
+          if (activeSessionRef.current !== confirmedSession) return;
+          setMessages((current) => current.map((m) => m.role === "assistant" && m.turnId === turnId
+            && (m.status === "accepted" || m.status === "running") ? { ...m, status: "interrupted" } : m));
+          setRequestError({ code: "history_unavailable", message: "暂时无法读取学习记录。", recoverySessionId: confirmedSession });
         });
       }
+      return;
     }
+    if (!event.session_id || event.session_id !== activeSessionRef.current || !event.turn_id) return;
+    if (!event.type.startsWith("chat.") && !event.type.startsWith("tool.") && !event.type.startsWith("worker.") && event.type !== "stream.gap") return;
+    if (pendingRequests.current.size && !inFlightTurnIds.current.has(event.turn_id)) {
+      let waiting = false;
+      for (const id of pendingRequests.current.keys()) {
+        if (pendingDrafts && pendingDrafts.current.get(id)?.sessionId !== event.session_id) continue;
+        waiting = true;
+        const frames = beforeAck.get(id);
+        if (frames === null) continue;
+        if (!frames) beforeAck.set(id, [event]);
+        else if (frames.length < MAX_EARLY_EVENTS) frames.push(event);
+        else beforeAck.set(id, null);
+      }
+      if (waiting) return;
+    }
+    applyStream(event);
+  };
+
+  function applyStream(event: ServerEvent) {
     if (!event.session_id || event.session_id !== activeSessionRef.current || !event.turn_id) return;
     if (event.type === "stream.gap") void loadTurns(event.session_id);
     if (event.type === "chat.cancelled") cancelledTurnIds?.current.add(event.turn_id);
     const wasInFlight = inFlightTurnIds.current.has(event.turn_id);
-    if (["chat.completed", "chat.message.completed", "chat.error", "chat.cancelled"].includes(event.type)) {
+    if (TERMINAL_EVENTS.has(event.type)) {
       inFlightTurnIds.current.delete(event.turn_id);
     }
     const cancellationRequested = cancelledTurnIds?.current.has(event.turn_id) ?? false;
@@ -333,35 +394,23 @@ export function createRealtimeEventHandler({
       const next = [...current];
       const assistantId = `${event.turn_id}:assistant`;
       let index = next.findIndex((message) => message.id === assistantId);
-      const ensureAssistant = () => {
-        if (index >= 0) return;
-        const optimisticIndex = next.findIndex((m) => m.role === "assistant" && (m.id.endsWith(":assistant") && (m.status === "accepted" || pendingRequests.current.has(m.turnId))));
-        if (optimisticIndex >= 0) {
-          next[optimisticIndex] = {
-            ...next[optimisticIndex],
-            id: assistantId,
-            turnId: event.turn_id!,
-            status: "running",
-            startedAt: event.type === "chat.started" ? event.timestamp : next[optimisticIndex].startedAt,
-          };
-          index = optimisticIndex;
-          return;
-        }
-        next.push({ id: assistantId, turnId: event.turn_id!, role: "assistant", content: "", status: "running", activities: [], createdAt: event.timestamp, startedAt: event.type === "chat.started" ? event.timestamp : undefined });
+      if (index < 0) {
+        const status = event.type === "chat.accepted" ? "accepted" : "running";
+        next.push({ id: assistantId, turnId: event.turn_id!, role: "assistant", content: "", status, activities: [], createdAt: event.timestamp, startedAt: event.type === "chat.started" ? event.timestamp : undefined });
         index = next.length - 1;
-      };
-      if (event.type.startsWith("chat.") || event.type.startsWith("tool.") || event.type.startsWith("worker.") || event.type === "stream.gap") ensureAssistant();
-      if (index < 0) return next;
+      }
       const message = { ...next[index], activities: [...(next[index].activities ?? [])] };
-      if (["cancelled", "completed", "failed", "interrupted"].includes(message.status ?? "")) return next;
+      if (TERMINAL_STATUSES.has(message.status ?? "")) return current;
       if (message.status === "cancelling" && !["chat.cancelled", "chat.error"].includes(event.type)) return next;
       if (event.type === "chat.accepted") {
+        if (message.status === "running") return current;
         message.status = "accepted";
         message.queuePosition = typeof event.payload.queue_position === "number" ? event.payload.queue_position : undefined;
         message.queueWaitedS = typeof event.payload.waited_s === "number" ? event.payload.waited_s : undefined;
         message.queueObservedAt = event.timestamp;
       }
       const delta = typeof event.payload.delta === "string" ? event.payload.delta : "";
+      if (event.type === "chat.delta" || event.type === "chat.reasoning.delta") message.status = "running";
       if (event.type === "chat.delta") {
         message.content += delta;
         if (delta.trim()) {
@@ -394,7 +443,7 @@ export function createRealtimeEventHandler({
         );
       }
       if (event.type === "chat.error") {
-        message.status = "failed";
+        message.status = event.payload.status === "interrupted" ? "interrupted" : "failed";
         message.completedAt = event.timestamp;
         message.activitySummary = undefined;
         message.activities = message.activities.map((item) =>
@@ -439,5 +488,5 @@ export function createRealtimeEventHandler({
       next[index] = message;
       return next;
     });
-  };
+  }
 }
