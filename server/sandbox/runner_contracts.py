@@ -79,8 +79,21 @@ class RunnerResult:
     peak_memory_bytes: int | None = None
 
 
+@dataclass(frozen=True)
+class RunnerSnapshot:
+    status: RunnerAttemptStatus | None
+    events: tuple[RunnerEvent, ...] = ()
+    result: RunnerResult | None = None
+
+
 class ResidentRunner(Protocol):
     """Receives trusted task requests with the identity of one Runner attempt."""
+
+    supports_sync: bool
+
+    async def sync(self, attempt: RunnerAttempt, *, after: int, limit: int) -> RunnerSnapshot:
+        """Read one coherent page without acknowledging the result."""
+        ...
 
     async def ready(self) -> bool:
         """Report whether this Runner generation can accept work."""

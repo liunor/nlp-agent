@@ -58,6 +58,7 @@ vi.mock("@/platform/http/api", () => ({
     cancelTurn: cancelTurnMock,
     deleteSession: deleteSessionMock,
     listTurns: listTurnsMock,
+    getTurn: vi.fn().mockResolvedValue(null),
     renameSession: renameSessionMock,
     login: vi.fn(),
     logout: vi.fn(async () => undefined),
@@ -67,14 +68,15 @@ vi.mock("@/platform/http/api", () => ({
 
 vi.mock("@/platform/realtime/client", () => ({
   StudentSocket: class {
-    constructor(handler: (event: ServerEvent) => void, ...args: unknown[]) {
-      socketConstructMock(handler, ...args);
+    constructor(handler: (event: ServerEvent) => void, private readonly onStatus: (status: "connected") => void, ...args: unknown[]) {
+      socketConstructMock(handler, onStatus, ...args);
       socketEventHandlerRef.current = handler;
     }
 
-    connect() { socketConnectMock(); }
+    connect() { socketConnectMock(); this.onStatus("connected"); }
     close() { socketCloseMock(); }
     setSession() {}
+    resume() {}
     sendChat(...args: unknown[]) { sendChatMock(...args); }
     cancel(...args: unknown[]) { socketCancelMock(...args); }
   },
@@ -697,6 +699,135 @@ describe("useStudentWorkspace settings", () => {
     expect(result.current.activeSessionId).toBe("session-fresh");
     expect(sendChatMock).toHaveBeenCalledTimes(1);
     expect(sendChatMock.mock.calls[0][0]).toBe("session-fresh");
+  });
+
+  it("does not keep a phantom running reply when the initial session cannot be created", async () => {
+    const { result } = renderHook(() => useStudentWorkspace());
+    await waitFor(() => expect(result.current.bootStatus).toBe("ready"));
+    createSessionMock.mockRejectedValueOnce(new TypeError("offline"));
+    await act(async () => { await result.current.send("保留提问"); });
+    expect(result.current.isRunning).toBe(false);
+    expect(result.current.messages).toMatchObject([{ role: "user", status: "failed", content: "保留提问" }]);
+    expect(sendChatMock).not.toHaveBeenCalled();
+    await act(async () => { await result.current.send("再次提问"); });
+    expect(sendChatMock).toHaveBeenCalledOnce();
+  });
+
+  it("preserves an unacknowledged stop when the user opens another conversation", async () => {
+    const { result } = renderHook(() => useStudentWorkspace());
+    await waitFor(() => expect(result.current.bootStatus).toBe("ready"));
+    await act(async () => { await result.current.send("要停下的提问"); });
+    const requestId = sendChatMock.mock.calls[0][2] as string;
+    act(() => result.current.cancel());
+    await act(async () => { result.current.startNewChat(); });
+    const ack: ServerEvent = {
+      v: "1", type: "command.ack", request_id: requestId, session_id: "session-new",
+      turn_id: "turn-old", timestamp: new Date().toISOString(), payload: { command: "chat.send" },
+    };
+    act(() => {
+      socketEventHandlerRef.current?.(ack);
+      socketEventHandlerRef.current?.(ack);
+    });
+    expect(socketCancelMock).toHaveBeenCalledExactlyOnceWith("turn-old");
+    expect(result.current.messages).toEqual([]);
+    expect(result.current.isRunning).toBe(false);
+  });
+
+  it.each(["completed", "interrupted", "cancelled", "failed"])(
+    "restores a %s duplicate ACK even when there is no final frame to replay", async (status) => {
+      const { result } = renderHook(() => useStudentWorkspace());
+      await waitFor(() => expect(result.current.bootStatus).toBe("ready"));
+      await act(async () => { await result.current.send("之前的提问"); });
+      const timestamp = new Date().toISOString();
+      listTurnsMock.mockResolvedValueOnce({ items: [{
+        session_id: "session-new", turn_id: "saved", input_text: "之前的提问", status, created_at: timestamp,
+        final_text: status === "completed" ? "保存的正文" : null,
+      }] });
+      const ack: ServerEvent = {
+        v: "1", type: "command.ack", request_id: sendChatMock.mock.calls[0][2], session_id: "session-new",
+        turn_id: "saved", timestamp, payload: { command: "chat.send", duplicate: true, status },
+      };
+      await act(async () => { socketEventHandlerRef.current?.(ack); });
+      expect(result.current.messages).toHaveLength(2);
+      expect(result.current.messages.at(-1)).toMatchObject({ status, content: status === "completed" ? "保存的正文" : "" });
+      expect(result.current.isRunning).toBe(false);
+      expect(sendChatMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("does not let a stale running history row undo a stop during reconnect", async () => {
+    const { result } = renderHook(() => useStudentWorkspace());
+    await waitFor(() => expect(result.current.bootStatus).toBe("ready"));
+    await act(async () => { await result.current.send("停止后恢复"); });
+    const ack: ServerEvent = {
+      v: "1", type: "command.ack", request_id: sendChatMock.mock.calls[0][2], session_id: "session-new",
+      turn_id: "turn-1", timestamp: new Date().toISOString(), payload: { command: "chat.send", status: "running" },
+    };
+    act(() => socketEventHandlerRef.current?.(ack));
+    let finish!: () => void;
+    cancelTurnMock.mockReturnValueOnce(new Promise((resolve) => { finish = () => resolve({ status: "cancelled" }); }));
+    act(() => result.current.cancel());
+    expect(result.current.isCancelling).toBe(true);
+    listTurnsMock.mockResolvedValueOnce({ items: [{
+      session_id: "session-new", turn_id: "turn-1", input_text: "停止后恢复", status: "running", created_at: ack.timestamp,
+    }] });
+    const onReady = socketConstructMock.mock.calls.at(-1)?.[3] as () => Promise<void>;
+    await act(async () => { await onReady(); });
+    expect(result.current.isCancelling).toBe(true);
+    await act(async () => { finish(); });
+    expect(result.current.messages.at(-1)?.status).toBe("cancelled");
+    expect(result.current.isRunning).toBe(false);
+  });
+
+  it("forwards a stop requested before the send ACK only to the assigned turn", async () => {
+    const { result } = renderHook(() => useStudentWorkspace());
+    await waitFor(() => expect(result.current.bootStatus).toBe("ready"));
+    await act(async () => { await result.current.send("刚发出就停止"); });
+    const requestId = sendChatMock.mock.calls[0][2] as string;
+    act(() => result.current.cancel());
+    expect(cancelTurnMock).not.toHaveBeenCalled();
+    expect(socketCancelMock).not.toHaveBeenCalled();
+    const ack: ServerEvent = {
+      v: "1", type: "command.ack", request_id: requestId, session_id: "session-new",
+      turn_id: "server-turn", timestamp: new Date().toISOString(), payload: { command: "chat.send" },
+    };
+    act(() => {
+      socketEventHandlerRef.current?.(ack);
+      socketEventHandlerRef.current?.(ack);
+      socketEventHandlerRef.current?.({ ...ack, type: "chat.started", payload: {} });
+    });
+    expect(socketCancelMock).toHaveBeenCalledExactlyOnceWith("server-turn");
+    expect(result.current.isCancelling).toBe(true);
+    act(() => socketEventHandlerRef.current?.({ ...ack, type: "chat.cancelled", payload: {} }));
+    expect(result.current.isRunning).toBe(false);
+    expect(result.current.messages.at(-1)?.status).toBe("cancelled");
+  });
+
+  it("ignores late output when a stop timed out before the send ACK", async () => {
+    const { result } = renderHook(() => useStudentWorkspace());
+    await waitFor(() => expect(result.current.bootStatus).toBe("ready"));
+    await act(async () => { await result.current.send("网络很慢"); });
+    const requestId = sendChatMock.mock.calls[0][2] as string;
+    vi.useFakeTimers();
+    try {
+      act(() => result.current.cancel());
+      act(() => { vi.advanceTimersByTime(2_100); });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(result.current.isRunning).toBe(false);
+    const delta: ServerEvent = {
+      v: "1", type: "chat.delta", session_id: "session-new", turn_id: "slow-turn",
+      timestamp: new Date().toISOString(), payload: { delta: "迟到的回答" },
+    };
+    act(() => socketEventHandlerRef.current?.(delta));
+    expect(result.current.isRunning).toBe(false);
+    act(() => socketEventHandlerRef.current?.({
+      ...delta, type: "command.ack", request_id: requestId, payload: { command: "chat.send" },
+    }));
+    expect(socketCancelMock).toHaveBeenCalledExactlyOnceWith("slow-turn");
+    expect(result.current.messages).toHaveLength(2);
+    expect(result.current.messages.at(-1)).toMatchObject({ turnId: "slow-turn", status: "interrupted", content: "" });
   });
 
   it("marks a running turn as cancelling immediately and uses the HTTP cancellation path", async () => {

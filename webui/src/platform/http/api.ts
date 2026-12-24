@@ -542,6 +542,8 @@ export const api = {
     }),
   listTurns: (sessionId: string) =>
     request<{ items: TurnRecord[] }>(`/sessions/${encodeURIComponent(sessionId)}/turns?limit=500`),
+  getTurn: (turnId: string, signal?: AbortSignal) =>
+    request<TurnRecord>(`/chat/turns/${encodeURIComponent(turnId)}`, { signal, cache: "no-store" }),
   cancelTurn: (turnId: string) =>
     request<TurnRecord>(`/chat/turns/${encodeURIComponent(turnId)}/cancel`, { method: "POST" }),
   getSettings: (signal?: AbortSignal, expectedUserId?: string) => request<{ preferences: { settings?: Partial<UserSettings> }; runtime: SettingsRuntime }>("/settings", {

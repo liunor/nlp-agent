@@ -105,8 +105,8 @@ function ClassroomElapsed({ since, busy }: { since: number; busy: boolean }) {
   </span>;
 }
 
-function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, userId, workspaceId, onSourceConsumed, executionDisabled = false }: { userId: string | null; workspaceId?:string; onSourceConsumed?:()=>void; onExplainCode: (source: string) => void; sourceRequest?: SandboxSourceRequest | null; executionDisabled?: boolean }) {
-  const classroom = useClassroomTask(userId, workspaceId);
+function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, userId, workspaceId, onSourceConsumed, classroomConnected, executionDisabled = false }: { classroomConnected?: boolean; userId: string | null; workspaceId?:string; onSourceConsumed?:()=>void; onExplainCode?: (source: string) => void; sourceRequest?: SandboxSourceRequest | null; executionDisabled?: boolean }) {
+  const classroom = useClassroomTask(userId, workspaceId, classroomConnected);
   const useKernel = classroom.mode === "kernel" && !classroom.active;
   const classroomOutput = classroom.task && (classroom.task.stdout || classroom.task.stderr)
     ? formatSandboxOutput(classroom.task.stdout ?? "", classroom.task.stderr ?? "")
@@ -504,7 +504,7 @@ function SandboxPhaseZeroPanel({ onExplainCode, sourceRequest, userId, workspace
         <button type="button" aria-label="放大代码字体" title="放大代码字体" disabled={editorFontSize >= MAX_EDITOR_FONT_SIZE} onClick={() => setEditorFontSize((size) => Math.min(MAX_EDITOR_FONT_SIZE, size + 1))}><ZoomIn size={16} /></button>
         <button type="button" aria-label="复制代码" title={copyStatus === "copied" ? "已复制" : "复制代码"} onClick={() => void copySource()}><Copy size={16} /></button>
         <button type="button" aria-label="下载代码" title="下载代码 (Ctrl/Cmd+S)" onClick={downloadSource}><Download size={16} /></button>
-        <button type="button" aria-label="解释此代码" title="交给主页面智能体解释" onClick={() => onExplainCode(source)}><MessageSquareText size={16} /></button>
+        <button type="button" aria-label="解释此代码" title="交给主页面智能体解释" disabled={!onExplainCode} onClick={() => onExplainCode?.(source)}><MessageSquareText size={16} /></button>
         <button type="button" aria-label="清空代码" title="清空代码" onClick={() => updateSourceAndSelection("", 0)}><Trash2 size={16} /></button>
       </div>
     </header>
@@ -641,7 +641,7 @@ function ToolPicker({ onOpenTool, fileUnreadCount = 0 }: { onOpenTool: (tool: To
   </nav>;
 }
 
-export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, onToolMenuOpenChange, onOpenTool, onReorderTools, onCloseTool, onActiveToolChange, onExplainCode, sandboxExecutionDisabled = false, learningPanel, knowledgeBookPanel, whiteboardPanel, sandboxSource, filesUserId, filesWorkspaceId, filesPreview, fileUnreadCount = 0, filesOpenMessagesRequest = 0, filesOpenFilesRequest = 0, onSandboxSourceConsumed }: {
+export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, onToolMenuOpenChange, onOpenTool, onReorderTools, onCloseTool, onActiveToolChange, onExplainCode, classroomConnected, sandboxExecutionDisabled = false, learningPanel, knowledgeBookPanel, whiteboardPanel, sandboxSource, filesUserId, filesWorkspaceId, filesPreview, fileUnreadCount = 0, filesOpenMessagesRequest = 0, filesOpenFilesRequest = 0, onSandboxSourceConsumed }: {
   open: boolean;
   expanded: boolean;
   openTools: ToolDockTool[];
@@ -652,7 +652,8 @@ export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, 
   onReorderTools: (draggedTool: ToolDockTool, targetTool: ToolDockTool, position: ToolDockTabDropPosition) => void;
   onCloseTool: (tool: ToolDockTool) => void;
   onActiveToolChange: (tool: ToolDockTool | null) => void;
-  onExplainCode: (source: string) => void;
+  onExplainCode?: (source: string) => void;
+  classroomConnected?: boolean;
   sandboxExecutionDisabled?: boolean;
   learningPanel: ReactNode;
   knowledgeBookPanel: ReactNode;
@@ -870,7 +871,7 @@ export function ToolDock({ open, expanded, openTools, activeTool, toolMenuOpen, 
           const panelShare = currentPanelWidths[index] ?? 0;
           return <Fragment key={tool}>
             <div className="tool-dock-panel" data-active={tool === activeTool ? "true" : "false"}>
-              {tool === "files" ? <FilesPanel key={filesUserId + ":" + filesWorkspaceId} userId={filesUserId} workspaceId={filesWorkspaceId} previewRequest={filesPreview} openMessagesRequest={filesOpenMessagesRequest} openFilesRequest={filesOpenFilesRequest} /> : tool === "learning" ? learningPanel : tool === "book" ? knowledgeBookPanel : tool === "whiteboard" ? whiteboardPanel : <SandboxPhaseZeroPanel key={`${filesUserId}:${filesWorkspaceId}`} userId={filesUserId} workspaceId={filesWorkspaceId} onSourceConsumed={onSandboxSourceConsumed} onExplainCode={onExplainCode} sourceRequest={sandboxSource} executionDisabled={sandboxExecutionDisabled} />}
+              {tool === "files" ? <FilesPanel key={filesUserId + ":" + filesWorkspaceId} userId={filesUserId} workspaceId={filesWorkspaceId} previewRequest={filesPreview} openMessagesRequest={filesOpenMessagesRequest} openFilesRequest={filesOpenFilesRequest} /> : tool === "learning" ? learningPanel : tool === "book" ? knowledgeBookPanel : tool === "whiteboard" ? whiteboardPanel : <SandboxPhaseZeroPanel key={`${filesUserId}:${filesWorkspaceId}`} userId={filesUserId} workspaceId={filesWorkspaceId} onSourceConsumed={onSandboxSourceConsumed} onExplainCode={onExplainCode} sourceRequest={sandboxSource} classroomConnected={classroomConnected} executionDisabled={sandboxExecutionDisabled} />}
             </div>
             {index < openTools.length - 1 && <div className="tool-dock-panel-resizer" role="separator" aria-label={`调整${item.label}与${tools.find((candidate) => candidate.id === openTools[index + 1])?.label ?? "下个页面"}面板宽度`} aria-orientation="vertical" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(panelShare)} tabIndex={0} onLostPointerCapture={() => { panelResizeStart.current = null; setPanelResizing(false); }} onPointerDown={(event) => beginPanelResize(index, event)} onKeyDown={(event) => resizePanelWithKeyboard(index, event)}><i /></div>}
           </Fragment>;

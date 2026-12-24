@@ -22,6 +22,27 @@ async def test_runner_control_path_preserves_prefix_and_authentication(prefix):
                                runner_id="second", runner_epoch="boot", transport=httpx.MockTransport(handle))
     try:
         assert await runner.ready()
+        assert not runner.supports_sync
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sequence,cleaned,last", [(2, True, 2), (1, False, 1), (1, True, 2)])
+async def test_sync_rejects_inconsistent_snapshots(sequence, cleaned, last):
+    async def handle(request):
+        assert request.url.path == "/runners/second/v1/runner/sync"
+        return httpx.Response(200, json={
+            "status": {"state": "finished", "cleanup_confirmed": cleaned},
+            "events": [{"sequence": sequence, "kind": "started"}],
+            "result": {"last_event_sequence": last, "exit_code": 0, "reason": "exited", "artifacts": []},
+        })
+
+    runner = HttpResidentRunner("https://runner.example/runners/second", "a" * 32,
+                                runner_id="second", runner_epoch="boot", transport=httpx.MockTransport(handle))
+    try:
+        with pytest.raises(ValueError, match="gap|requires cleanup"):
+            await runner.sync(RunnerAttempt("task", "attempt", 1, "second", "boot"), after=0, limit=1)
     finally:
         await runner.close()
 

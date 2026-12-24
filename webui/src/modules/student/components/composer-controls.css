@@ -1,6 +1,25 @@
 /* Match the original compact learning settings trigger for both controls. */
 /* Model capability changes must not move the attachment button or brand. */
 .composer .composer-toolbar { gap: 8px; }
+.composer-toolbar .send-button + .send-button { margin-left: 0; }
+.composer-queued {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 16px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.composer-queued button {
+  flex-shrink: 0;
+  padding: 5px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+}
+.composer-queued button:hover { text-decoration: underline; }
 @media (max-width: 640px) {
   .composer .composer-toolbar { gap: 6px; padding-left: 10px; }
 }

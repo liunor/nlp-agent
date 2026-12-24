@@ -1,5 +1,6 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { ToolDock } from "./ToolDock";
+import { useClassroomTask } from "./useClassroomTask";
 
 const mocks = vi.hoisted(() => ({
   lease: vi.fn(), usage: vi.fn(), execute: vi.fn(), restart: vi.fn(),
@@ -107,6 +108,26 @@ it("ignores a late cancellation response after a new classroom task starts", asy
   await act(async () => { finishCancel(); });
   expect(run).toBeDisabled();
   expect(screen.getByRole("button", { name: "取消任务" })).toBeEnabled();
+});
+
+it("uses notifications online and switches back to fast polling on disconnect", async () => {
+  sessionStorage.setItem('nova.classroom.task.["student","default"]', "active");
+  mocks.mode.mockResolvedValue({ enabled: true, accepting_tasks: true });
+  mocks.task.mockResolvedValue({ task_id: "active", status: "running" });
+  const hook = renderHook((connected) => useClassroomTask("student", "default", connected), { initialProps: true });
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_999); });
+  expect(mocks.task).toHaveBeenCalledTimes(1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(mocks.task).toHaveBeenCalledTimes(2);
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent("classroom.task.updated", { detail: "active" }));
+  });
+  expect(mocks.task).toHaveBeenCalledTimes(3);
+  await act(async () => { hook.rerender(false); });
+  expect(mocks.task).toHaveBeenCalledTimes(4);
+  await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+  expect(mocks.task).toHaveBeenCalledTimes(5);
+  hook.unmount();
 });
 
 it("coalesces classroom notifications and clears the previous result on resubmit", async () => {

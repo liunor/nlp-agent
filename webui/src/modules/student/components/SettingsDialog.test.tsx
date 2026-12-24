@@ -133,6 +133,20 @@ describe("SettingsDialog", () => {
     for (const affiliation of ["乐山师范学院", "人工智能与机器人学院", "四川省哲学社会科学重点实验室", "特殊教育语言智能", "四川省高校重点实验室", "互联网自然语言智能处理"]) {
       expect(screen.getByText(affiliation)).toBeVisible();
     }
+    expect(screen.getByText("核心共创成员")).toBeVisible();
+    expect(screen.getByText("11 位团队成员")).toBeVisible();
+    const studentList = screen.getByRole("list", { name: "开发学生" });
+    const teacherList = screen.getByRole("list", { name: "指导教师" });
+    expect(studentList.compareDocumentPosition(teacherList) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(studentList).getAllByRole("listitem")).toHaveLength(7);
+    for (const name of ["桂林", "李勇文", "王程", "苏伟", "周昊屹", "郑程鹏", "杨双霜"]) {
+      expect(within(studentList).getByText(name)).toBeVisible();
+    }
+    expect(within(teacherList).getAllByRole("listitem")).toHaveLength(4);
+    for (const name of ["金澎", "苏宁", "许玲娇", "陈兴元"]) {
+      expect(within(teacherList).getByText(name)).toBeVisible();
+    }
+    expect(within(teacherList).queryByText("指导教师")).not.toBeInTheDocument();
     const contributionList = screen.getByRole("list", { name: "可以参与的方向" });
     expect(contributionList).toBeVisible();
     expect(within(contributionList).getAllByRole("listitem")).toHaveLength(7);

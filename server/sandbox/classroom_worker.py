@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+from collections import deque
 from datetime import UTC, timedelta
 import logging
+from time import perf_counter
 from typing import Awaitable, Callable
 from uuid import uuid4
 
@@ -16,7 +18,9 @@ from sqlalchemy.orm import defer
 from server.infrastructure.mysql.models import SandboxClassroomQueueModel, SandboxClassroomTaskModel as Task
 
 from .classroom_tasks import _utc_now
-from .runner_contracts import PROFILES, ResidentRunner, RunnerAttempt, RunnerEvent, RunnerFile, RunnerResult, decode_inputs
+from .runner_contracts import (
+    PROFILES, ResidentRunner, RunnerAttempt, RunnerEvent, RunnerFile, RunnerResult, RunnerSnapshot, decode_inputs,
+)
 from .classroom_worker_services import (
     authorize_classroom_continuation,
     authorize_classroom_task,
@@ -73,6 +77,8 @@ class ClassroomWorker:
         self._poll_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._capacity = asyncio.Semaphore(slots)
+        self._ack_capacity = asyncio.Semaphore(slots)
+        self._released: deque[tuple[float, str]] = deque(maxlen=slots)
         self._failed: set[RunnerAttempt] = set()
         self._inflight: dict[RunnerAttempt, asyncio.Task] = {}
         self._recheck: set[str] = set()
@@ -129,7 +135,7 @@ class ClassroomWorker:
 
     async def _step(self, attempt: RunnerAttempt) -> Exception | None:
         try:
-            async with self._capacity, asyncio.timeout(10):
+            async with asyncio.timeout(10):
                 await self._reconcile(attempt)
             self._failed.discard(attempt)
         except Exception as error:
@@ -226,9 +232,21 @@ class ClassroomWorker:
                 task.attempt_deadline = now + timedelta(seconds=self.attempt_seconds)
                 task.status = "preparing"
                 attempts.append(self._attempt(task))
-            claimed = [(task.owner_user_id, task.workspace_id, task.id) for task in waiting if task.status == "preparing"]
-        for change in claimed:
-            self._changed(*change)
+            claimed = [
+                (task.owner_user_id, task.workspace_id, task.id, task.attempt_id, task.created_at)
+                for task in waiting if task.status == "preparing"
+            ]
+        for owner, workspace, task_id, attempt_id, created in claimed:
+            logger.info("classroom claim task=%s attempt=%s runner=%s queue_wait_ms=%.2f",
+                        task_id, attempt_id, self.runner_id, (now - created).total_seconds() * 1000)
+            if self._released:
+                released, previous = self._released.popleft()
+                logger.info("classroom refill runner=%s previous=%s task=%s slot_refill_ms=%.2f",
+                            self.runner_id, previous, task_id, (perf_counter() - released) * 1000)
+            self._changed(owner, workspace, task_id)
+        if len(claimed) < available:
+            # Do not include idle time without queued work in the next sample.
+            self._released.clear()
         return attempts
 
     def _attempt(self, task: Task) -> RunnerAttempt:
@@ -251,10 +269,20 @@ class ClassroomWorker:
         return await db.scalar(query.with_for_update() if lock else query)
 
     async def _reconcile(self, attempt: RunnerAttempt) -> None:
+        async with self._capacity:
+            needs_ack = await self._sync_attempt(attempt)
+        # Cleanup and the result transaction are complete. Keep the attempt
+        # in flight for retry safety, but let the next job use this slot.
+        if needs_ack:
+            async with self._ack_capacity:
+                await self._acknowledge(attempt)
+
+    async def _sync_attempt(self, attempt: RunnerAttempt) -> bool:
+        """Return whether a durable result needs acknowledgement."""
         async with self.session_factory() as db:
             task = await self._task(db, attempt)
             if task is None:
-                return
+                return False
             ack_pending = task.result_ack_pending
             owner, workspace = task.owner_user_id, task.workspace_id
             profile = task.profile_version
@@ -267,25 +295,36 @@ class ClassroomWorker:
             check = self.authorize_continuation if start_requested else self.authorize
             authorized = state not in ACTIVE_STATES or await check(db, task)
         if ack_pending:
-            await self._acknowledge(attempt)
-            return
+            return True
         if state not in ACTIVE_STATES or deadline is None:
-            return
+            return False
 
-        remote = await self.runner.status(attempt)
+        sync_started = perf_counter()
+        # Cancellation must not depend on a successful output or artifact read.
+        cancelling = not authorized or state == "cancelling"
+        aggregate = getattr(self.runner, "supports_sync", False) is True
+
+        async def read_remote() -> RunnerSnapshot:
+            if aggregate:
+                return await self.runner.sync(attempt, after=cursor, limit=EVENT_PAGE_SIZE)
+            return RunnerSnapshot(await self.runner.status(attempt))
+
+        snapshot = RunnerSnapshot(None) if cancelling else await read_remote()
+        remote = snapshot.status
         deadline_reached = deadline <= _utc_now() and (remote is None or not remote.cleanup_confirmed)
-        if deadline_reached and authorized and state != "cancelling":
+        if deadline_reached and not cancelling:
             # Persist the reason before the RPC so a lost cancel response is recoverable.
             async with self.session_factory.begin() as db:
                 task = await self._task(db, attempt, lock=True)
                 if task is None or task.status not in ACTIVE_STATES:
-                    return
+                    return False
                 if task.status != "cancelling":
                     task.exit_reason = "timed_out"
                     task.status = "cancelling"
-        if not authorized or state == "cancelling" or deadline_reached:
+        if cancelling or deadline_reached:
             await self.runner.cancel(attempt)
-            remote = await self.runner.status(attempt)
+            snapshot = await read_remote()
+            remote = snapshot.status
         elif remote is None and start_requested:
             # An earlier start may have run. Keep its budget and identity until
             # the original Runner confirms cleanup or the deadline is reached.
@@ -296,29 +335,45 @@ class ClassroomWorker:
                     task.status = "recovering"
             if changed:
                 self._changed(owner, workspace, attempt.task_id)
-            return
+            return False
         elif remote is None or remote.state == "reserved":
+            reserving = perf_counter()
             reservation = await self.runner.reserve(
                 attempt, profile_version=profile, expires_at=deadline.replace(tzinfo=UTC)
             )
+            reserved = perf_counter()
             prepared = await self._prepare_start(attempt)
             if prepared is None:
                 await self.runner.cancel(attempt)
                 self._check_soon()
-                return
+                return False
             source, inputs = prepared
+            starting = perf_counter()
             await self.runner.start(reservation, source=source, inputs=inputs)
+            logger.info("classroom start task=%s attempt=%s lookup_ms=%.2f reserve_ms=%.2f prepare_ms=%.2f start_ms=%.2f",
+                        attempt.task_id, attempt.attempt_id, (reserving - sync_started) * 1000,
+                        (reserved - reserving) * 1000, (starting - reserved) * 1000, (perf_counter() - starting) * 1000)
             self._check_soon()
-            return
+            return False
 
         if remote is None:
-            return
-        events = await self.runner.events(attempt, after=cursor, limit=EVENT_PAGE_SIZE)
-        result = await self.runner.result(attempt) if remote.cleanup_confirmed else None
+            return False
+        if not aggregate:
+            events = await self.runner.events(attempt, after=cursor, limit=EVENT_PAGE_SIZE)
+            result = await self.runner.result(attempt) if remote.cleanup_confirmed else None
+        else:
+            events, result = snapshot.events, snapshot.result
+
+        # Idle polls still check authorization, but need no row lock or write.
+        if (authorized and not deadline_reached and state in {"running", "collecting"}
+                and remote.state == state and not remote.cleanup_confirmed and not events and result is None):
+            return False
+
+        writing = perf_counter()
         async with self.session_factory.begin() as db:
             task = await self._task(db, attempt, lock=True)
             if task is None or task.status not in ACTIVE_STATES:
-                return
+                return False
             task.output = self._append_events(task.output or {}, events, retain_text=authorized)
             if not authorized:
                 task.status = "cancelling"
@@ -354,13 +409,18 @@ class ClassroomWorker:
                 task.active_owner_id = None
                 task.result_ack_pending = True
             changed = task.status != state or (task.output or {}).get("sequence", 0) != cursor
+        logger.info("classroom sync task=%s attempt=%s sync_ms=%.2f write_commit_ms=%.2f finalized=%s",
+                    attempt.task_id, attempt.attempt_id, (writing - sync_started) * 1000,
+                    (perf_counter() - writing) * 1000, finalized)
         if changed:
             self._changed(owner, workspace, attempt.task_id)
         if finalized:
+            self._released.append((perf_counter(), attempt.task_id))
             self.wake()
-            await self._acknowledge(attempt)
-        elif changed and (state == "preparing" or len(events) == EVENT_PAGE_SIZE):
+            return True
+        if changed and (state == "preparing" or len(events) == EVENT_PAGE_SIZE):
             self._check_soon()
+        return False
 
     async def _prepare_start(self, attempt: RunnerAttempt) -> tuple[str, tuple[RunnerFile, ...]] | None:
         async with self.session_factory.begin() as db:
@@ -374,7 +434,10 @@ class ClassroomWorker:
             return task.source, decode_inputs(task.input_snapshot or [])
 
     async def _acknowledge(self, attempt: RunnerAttempt) -> None:
+        started = perf_counter()
         await self.runner.acknowledge_result(attempt)
+        logger.info("classroom ack task=%s attempt=%s ack_ms=%.2f", attempt.task_id, attempt.attempt_id,
+                    (perf_counter() - started) * 1000)
         async with self.session_factory.begin() as db:
             task = await self._task(db, attempt, lock=True)
             if task is not None:

@@ -21,10 +21,58 @@ from server.sandbox.contracts import SandboxScope
 from server.sandbox.classroom_worker_services import publish_classroom_result
 from server.sandbox.controller import router
 from server.sandbox.runner_client import HttpResidentRunner
-from server.sandbox.runner_contracts import RunnerAttempt, RunnerAttemptStatus, RunnerEvent, RunnerFile, RunnerResult
+from server.sandbox.runner_contracts import RunnerAttempt, RunnerAttemptStatus, RunnerEvent, RunnerFile, RunnerResult, RunnerSnapshot
 from tests.load.fake_classroom_runner import FakeClassroomRunner
 from server.sandbox.service import sandbox_lifecycle_service
 from server.web.database_auth import DatabaseSessionClaims
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supports_sync", [False, True])
+async def test_unchanged_running_attempt_checks_auth_without_write_transaction(supports_sync):
+    sessions = MagicMock()
+    runner = AsyncMock()
+    runner.supports_sync = supports_sync
+    runner.status.return_value = RunnerAttemptStatus("running", False)
+    runner.events.return_value = ()
+    runner.sync.return_value = RunnerSnapshot(runner.status.return_value)
+    allow = AsyncMock(return_value=True)
+    worker = ClassroomWorker(sessions, runner, runner_id="runner", runner_epoch="boot", authorize=allow)
+    worker._task = AsyncMock(return_value=SimpleNamespace(
+        result_ack_pending=False, owner_user_id="student", workspace_id="classroom", profile_version="python-base",
+        status="running", attempt_deadline=datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=1),
+        start_requested=True, output={"sequence": 1},
+    ))
+
+    await worker._reconcile(RunnerAttempt("task", "attempt", 1, "runner", "boot"))
+
+    allow.assert_awaited_once()
+    sessions.begin.assert_not_called()
+    runner.acknowledge_result.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pending_ack_does_not_hold_the_only_execution_slot():
+    worker = ClassroomWorker(MagicMock(), AsyncMock(), runner_id="runner", runner_epoch="boot", slots=1)
+    first, second = [RunnerAttempt(key, key, 1, "runner", "boot") for key in ("first", "second")]
+    acknowledging, release = asyncio.Event(), asyncio.Event()
+
+    async def acknowledge(attempt):
+        assert attempt == first
+        acknowledging.set()
+        await release.wait()
+
+    worker._sync_attempt = AsyncMock(side_effect=[True, False])
+    worker._acknowledge = acknowledge
+    previous = asyncio.create_task(worker._reconcile(first))
+    try:
+        async with asyncio.timeout(1):
+            await acknowledging.wait()
+            await worker._reconcile(second)
+            assert not previous.done()
+    finally:
+        release.set()
+        await previous
 
 
 @pytest.mark.asyncio
@@ -59,7 +107,8 @@ async def test_worker_wake_updates_other_slot_while_one_attempt_is_busy():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["logout", "expiry", "disabled", "revoke_all", "workspace", "before_publish"])
-async def test_classroom_authorization_across_start_and_publication(monkeypatch, change):
+@pytest.mark.parametrize("aggregate", [False, True])
+async def test_classroom_authorization_across_start_and_publication(monkeypatch, change, aggregate):
     now = datetime.now(UTC).replace(tzinfo=None)
     session = SimpleNamespace(
         user_id="student", workspace_id="classroom", authorization_version=1,
@@ -79,7 +128,9 @@ async def test_classroom_authorization_across_start_and_publication(monkeypatch,
     factory.return_value.__aenter__.return_value = db
     factory.begin.return_value.__aenter__.return_value = db
     runner = AsyncMock()
+    runner.supports_sync = aggregate
     runner.status.return_value = None
+    runner.sync.return_value = RunnerSnapshot(None)
     publish = AsyncMock()
     worker = ClassroomWorker(factory, runner, runner_id="runner", runner_epoch="boot", publish=publish)
     attempt = worker._attempt(task)
@@ -99,6 +150,7 @@ async def test_classroom_authorization_across_start_and_publication(monkeypatch,
 
     runner.status.return_value = RunnerAttemptStatus("running", False)
     runner.events.return_value = (RunnerEvent(1, "started"),)
+    runner.sync.return_value = RunnerSnapshot(runner.status.return_value, runner.events.return_value)
     await worker._reconcile(attempt)
     if change in {"disabled", "revoke_all", "workspace"}:
         runner.cancel.assert_awaited_once_with(attempt)
@@ -112,12 +164,22 @@ async def test_classroom_authorization_across_start_and_publication(monkeypatch,
     runner.status.return_value = RunnerAttemptStatus("finished", True)
     runner.events.return_value = (RunnerEvent(2, "stdout", b"42"),)
     runner.result.return_value = RunnerResult(2, 0, "exited", ())
+    runner.sync.return_value = RunnerSnapshot(
+        runner.status.return_value, runner.events.return_value, runner.result.return_value,
+    )
     await worker._reconcile(attempt)
     if change in {"logout", "expiry"}:
         assert task.status == "completed" and task.output["stdout"] == "42"
     else:
         assert task.status == "cancelled" and task.output is None
     runner.acknowledge_result.assert_awaited_once_with(attempt)
+    if aggregate:
+        runner.status.assert_not_awaited()
+        runner.events.assert_not_awaited()
+        runner.result.assert_not_awaited()
+        assert runner.sync.await_count == 3
+    else:
+        runner.sync.assert_not_awaited()
     runner.start.assert_awaited_once()
 
 
@@ -193,7 +255,8 @@ async def test_submission_queue_boundary_and_active_owner_priority():
 
 
 @pytest.mark.asyncio
-async def test_classroom_task_http_lifecycle():
+async def test_classroom_task_http_lifecycle(caplog):
+    caplog.set_level("INFO", logger="server.sandbox")
     engine = _classroom_engine()
     factory = async_sessionmaker(engine)
     app = FastAPI()
@@ -246,6 +309,9 @@ async def test_classroom_task_http_lifecycle():
             assert created.status_code == 202
             task = created.json()
             assert task["status"] == "queued"
+            assert f"classroom submit task={task['task_id']}" in caplog.text
+            assert "queue_lookup_ms=" in caplog.text and "commit_ms=" in caplog.text
+            assert "NDI=" not in caplog.text
             assert "source" not in task
             task_url = f"{endpoint}/{task['task_id']}"
             assert (await client.post(endpoint, json={**submission, "request_key": "request-2"})).status_code == 409

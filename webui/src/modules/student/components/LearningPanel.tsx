@@ -78,7 +78,7 @@ export function LearningPanel({ open, onClose, title, context, meta, messages, c
   meta: SessionLearningMeta;
   messages: ChatMessage[];
   catalog?: TeacherCatalog | null;
-  onPrompt: (content: string) => void;
+  onPrompt?: (content: string) => void;
   onMeta: (patch: Partial<SessionLearningMeta>) => void;
 }) {
   const topic = (catalog?.topics ?? []).find((item) => item.id === context.topic_id);
@@ -159,8 +159,8 @@ export function LearningPanel({ open, onClose, title, context, meta, messages, c
         <h3><Lightbulb size={15} />巩固练习</h3>
         <p>这两个动作会把当前主题、已涉及概念和摘要一起发给教学 Agent，由它继续推进练习或检查理解。</p>
         <div className="practice-actions">
-          <button type="button" disabled={!hasPracticeMaterial} onClick={() => onPrompt(practicePrompt("practice", (meta.topic ?? context.topic_name) || "", pointNames, concepts, meta.summary))}>生成练习</button>
-          <button type="button" disabled={!hasPracticeMaterial} onClick={() => onPrompt(practicePrompt("check", (meta.topic ?? context.topic_name) || "", pointNames, concepts, meta.summary))}>检查理解</button>
+          <button type="button" disabled={!hasPracticeMaterial || !onPrompt} onClick={() => onPrompt?.(practicePrompt("practice", (meta.topic ?? context.topic_name) || "", pointNames, concepts, meta.summary))}>生成练习</button>
+          <button type="button" disabled={!hasPracticeMaterial || !onPrompt} onClick={() => onPrompt?.(practicePrompt("check", (meta.topic ?? context.topic_name) || "", pointNames, concepts, meta.summary))}>检查理解</button>
         </div>
         {!hasPracticeMaterial && <p className="practice-hint">至少完成一次教师讲解后，才能基于当前内容生成练习或检查理解。</p>}
       </section>

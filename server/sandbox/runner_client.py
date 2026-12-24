@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from .runner_contracts import RunnerAttempt, RunnerAttemptStatus, RunnerEvent, RunnerFile, RunnerReservation, RunnerResult
+from .runner_contracts import RunnerAttempt, RunnerAttemptStatus, RunnerEvent, RunnerFile, RunnerReservation, RunnerResult, RunnerSnapshot
 
 
 MAX_RESPONSE_BYTES = 2_000_000
@@ -27,6 +27,7 @@ class _Health(_Response):
     runner_id: str
     runner_epoch: str
     ready: bool
+    supports_sync: bool = False
 
 
 class _Reservation(_Response):
@@ -63,6 +64,11 @@ class _Result(_Response):
     peak_memory_bytes: int | None = Field(default=None, ge=0)
 
 
+class _Snapshot(_Events):
+    status: _Status | None
+    result: _Result | None
+
+
 def validate_runner_connection(origin: str, token: str, runner_id: str, runner_epoch: str) -> None:
     url = urlsplit(origin)
     if (
@@ -83,6 +89,7 @@ class HttpResidentRunner:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         validate_runner_connection(origin, token, runner_id, runner_epoch)
+        self.supports_sync = False
         self.runner_id = runner_id
         self.runner_epoch = runner_epoch
         self._client = httpx.AsyncClient(
@@ -120,9 +127,10 @@ class HttpResidentRunner:
             return bytes(body) if has_body and not missing else None
 
     async def ready(self) -> bool:
-        health = _Health.model_validate_json(await self._request("health") or b"")
+        health = _Health.model_validate_json(await self._request("health", supports_sync=True) or b"")
         if (health.runner_id, health.runner_epoch) != (self.runner_id, self.runner_epoch):
             raise ValueError("Runner health response identity does not match the configured generation.")
+        self.supports_sync = health.supports_sync
         return health.ready
 
     async def reserve(self, attempt: RunnerAttempt, *, profile_version: str, expires_at: datetime) -> RunnerReservation:
@@ -165,7 +173,10 @@ class HttpResidentRunner:
 
     async def events(self, attempt: RunnerAttempt, *, after: int, limit: int) -> tuple[RunnerEvent, ...]:
         body = await self._request("events", attempt=attempt, after=after, limit=limit)
-        values = _Events.model_validate_json(body or b"").events
+        return self._events(_Events.model_validate_json(body or b"").events, limit)
+
+    @staticmethod
+    def _events(values: list[_Event], limit: int) -> tuple[RunnerEvent, ...]:
         if len(values) > limit:
             raise ValueError("Runner returned more events than requested.")
         return tuple(RunnerEvent(event.sequence, event.kind, b64decode(event.content_b64, validate=True)) for event in values)
@@ -174,13 +185,34 @@ class HttpResidentRunner:
         body = await self._request("result", attempt=attempt, allow_missing=True)
         if body is None:
             return None
-        value = _Result.model_validate_json(body)
+        return self._result(_Result.model_validate_json(body))
+
+    @staticmethod
+    def _result(value: _Result) -> RunnerResult:
         artifacts = tuple(
             RunnerFile(file.path, file.sha256, b64decode(file.content_b64, validate=True)) for file in value.artifacts
         )
         if sum(len(file.content) for file in artifacts) > MAX_ARTIFACT_BYTES:
             raise ValueError("Runner artifacts exceed the permitted size.")
         return RunnerResult(value.last_event_sequence, value.exit_code, value.reason, artifacts, value.peak_memory_bytes)
+
+    async def sync(self, attempt: RunnerAttempt, *, after: int, limit: int) -> RunnerSnapshot:
+        body = await self._request("sync", attempt=attempt, after=after, limit=limit)
+        page = _Snapshot.model_validate_json(body or b"")
+        if page.status is None:
+            if page.events or page.result is not None:
+                raise ValueError("Unknown attempt returned data.")
+            return RunnerSnapshot(None)
+        status = RunnerAttemptStatus(page.status.state, page.status.cleanup_confirmed)
+        events = self._events(page.events, limit)
+        if any(event.sequence != i for i, event in enumerate(events, after + 1)):
+            raise ValueError("Runner snapshot has a gap in the event sequence.")
+        result = None
+        if page.result is not None:
+            if not status.cleanup_confirmed or page.result.last_event_sequence != after + len(events):
+                raise ValueError("Runner result requires cleanup and the final event page.")
+            result = self._result(page.result)
+        return RunnerSnapshot(status, events, result)
 
     async def acknowledge_result(self, attempt: RunnerAttempt) -> None:
         await self._request("acknowledge-result", attempt=attempt, has_body=False)

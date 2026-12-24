@@ -1,4 +1,4 @@
-"""Measure 2, 8 and 40 student submission waves on a test or staging deployment."""
+"""Measure 2, 8, 40 and 50 student submission waves on a test or staging deployment."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import json
 from math import ceil
 from pathlib import Path
 import re
-from time import monotonic
+from time import monotonic, perf_counter
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -19,7 +19,8 @@ import httpx
 from .t07_classroom_load import LoadTestError, _check_target, _profile_users, validate_base_url
 
 
-STAGES = (2, 8, 40)
+STAGES = (2, 8, 40, 50)
+WAIT_ONE = ("wait1", "import time; time.sleep(1); print(499500, flush=True)", "499500", False)
 TERMINAL = {"completed", "failed", "cancelled", "expired", "timed_out"}
 SITE_PATHS = ("/", "/api/v1/sessions")
 WORKLOADS = (
@@ -161,6 +162,7 @@ async def run_script(
             if not isinstance(task_id, str) or str(UUID(task_id)) != task_id:
                 raise ValueError("Invalid classroom task ID.")
 
+            row["task_id"] = task_id
             while True:
                 response = await client.get(f"/api/v1/sandbox/tasks/{task_id}")
                 response.raise_for_status()
@@ -266,6 +268,8 @@ async def benchmark(args: argparse.Namespace) -> dict:
     if len(users) != args.max_students or len({user["username"].casefold() for user in users}) != len(users):
         raise LoadTestError("The selected stage requires distinct provisioned test accounts.")
 
+    mode = getattr(args, "workload", "mixed")
+    workloads = {"mixed": WORKLOADS, "light": WORKLOADS[:1], "wait1": (WAIT_ONE,)}[mode]
     clients = []
     stages = []
     endurance = None
@@ -292,13 +296,20 @@ async def benchmark(args: argparse.Namespace) -> dict:
                 idle_samples = await idle_probe
             stop_load = asyncio.Event()
             load_probe = asyncio.create_task(sample_site(control, clients[0], stop_load))
+            wave_metrics = []
             try:
                 for wave in range(args.waves):
+                    started = perf_counter()
                     results = await asyncio.gather(*(
-                        run_script(client, WORKLOADS[(index + wave) % len(WORKLOADS)],
+                        run_script(client, workloads[(index + wave) % len(workloads)],
                                    poll_interval=args.poll_interval, observation_timeout=args.observation_timeout)
                         for index, client in enumerate(clients)
                     ))
+                    seconds = perf_counter() - started
+                    completed = sum(row["outcome"] == "completed" for row in results)
+                    wave_metrics.append({
+                        "seconds": seconds, "completed_per_second": completed / seconds if seconds else None, "summary": summarize(results),
+                    })
                     rows.extend(row | {"wave": wave + 1} for row in results)
                     if any(row["outcome"] != "completed" for row in results):
                         break
@@ -307,11 +318,11 @@ async def benchmark(args: argparse.Namespace) -> dict:
                 load_samples = await load_probe
             passed = all(row["outcome"] == "completed" for row in rows)
             stages.append({
-                "students": size, "passed": passed, "summary": summarize(rows),
+                "students": size, "passed": passed, "summary": summarize(rows), "waves": wave_metrics,
                 "site_baseline": summarize_site(idle_samples), "site_under_load": summarize_site(load_samples),
                 "workloads": {
                     name: summarize([row for row in rows if row["workload"] == name])
-                    for name, *_ in WORKLOADS if any(row["workload"] == name for row in rows)
+                    for name, *_ in workloads if any(row["workload"] == name for row in rows)
                 },
                 "requests": rows,
             })
@@ -332,6 +343,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--workload", choices=("mixed", "light", "wait1"), default="mixed")
     parser.add_argument("--max-students", type=int, choices=STAGES, default=2)
     parser.add_argument("--waves", type=int, choices=range(1, 21), default=2)
     parser.add_argument("--poll-interval", type=float, default=0.4)
