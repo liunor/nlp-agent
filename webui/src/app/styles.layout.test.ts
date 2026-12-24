@@ -416,4 +416,15 @@ describe("sandbox titlebar layout", () => {
     expect(docxFrameRule).not.toContain("65vh");
     expect(docxFrameRule).not.toContain("min-height: 480px");
   });
+
+  it("centers the welcome team credits cleanly under the composer without clipping on short viewports", () => {
+    const emptyHomeRule = stylesheet.match(/\.empty-thread-home\s*\{([^}]*)\}/)?.[1] ?? "";
+    const creditsRule = stylesheet.match(/\.welcome-team-credits\s*\{([^}]*)\}/)?.[1] ?? "";
+    const creditsRowRule = stylesheet.match(/\.welcome-team-row\s*\{([^}]*)\}/)?.[1] ?? "";
+
+    expect(emptyHomeRule).toContain("overflow-y: auto");
+    expect(creditsRule).toContain("width: fit-content");
+    expect(creditsRule).toContain("margin: 26px auto 0");
+    expect(creditsRowRule).toContain("justify-content: center");
+  });
 });

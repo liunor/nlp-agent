@@ -35,6 +35,7 @@ describe("student authentication gate", () => {
 
     expect(await screen.findByRole("heading", { name: "《自然语言处理》智能体 欢迎您！" })).toBeVisible();
     expect(screen.getByLabelText("学习问题")).toBeVisible();
+    expect(screen.getByRole("region", { name: "开发团队" })).toBeVisible();
     expect(screen.queryByRole("heading", { name: "NLP 学习平台" })).not.toBeInTheDocument();
   });
 

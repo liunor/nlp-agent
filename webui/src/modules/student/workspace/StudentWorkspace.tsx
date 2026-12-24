@@ -33,6 +33,7 @@ import { readKnowledgeBookUrl } from "@/modules/student/components/knowledgeBook
 import { LoginDialog } from "@/modules/student/components/LoginDialog";
 import { MessageList } from "@/modules/student/components/MessageList";
 import { canSubmitOwnFeedback, SettingsDialog } from "@/modules/student/components/SettingsDialog";
+import { WelcomeTeamCredits } from "@/modules/student/components/WelcomeTeamCredits";
 import { ReleaseUpdateNotice } from "@/modules/student/components/ReleaseUpdateNotice";
 import { FileTransferNotifier } from "@/modules/student/components/FileTransferNotifier";
 import { SchoolLogo } from "@/shared/ui/SchoolLogo";
@@ -450,6 +451,7 @@ export function StudentWorkspace({
                   />
                 }
               />
+              {SHOW_STUDENT_SCHOOL_BRANDING && <WelcomeTeamCredits />}
             </div>
           </section>
         </main>
@@ -708,6 +710,7 @@ export function StudentWorkspace({
               <h1>《自然语言处理》智能体 欢迎您！</h1>
               <p>从一个 NLP 概念、模型原理或练习问题开始。</p>
               {composer(true)}
+              {SHOW_STUDENT_SCHOOL_BRANDING && <WelcomeTeamCredits />}
             </div>
           </div>
         )}
