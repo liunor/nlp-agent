@@ -46,7 +46,6 @@ describe("student authentication bootstrap", () => {
     await act(async () => { harness.releaseAuth(); });
 
     await screen.findByText("《自然语言处理》智能体 欢迎您！");
-    expect(screen.getByRole("region", { name: "开发团队" })).toBeVisible();
     await waitFor(() => expect(harness.getLearningCatalog).toHaveBeenCalledTimes(1));
 
     fireEvent.click(screen.getByRole("button", { name: "学习设置" }));

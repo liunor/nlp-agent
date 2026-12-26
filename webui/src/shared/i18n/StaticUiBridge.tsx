@@ -22,7 +22,6 @@ const zhToEn: Record<string, string> = {
   "四川省哲学社会科学重点实验室": "Sichuan Key Laboratory of Philosophy and Social Sciences",
   "互联网自然语言智能处理": "Internet Natural Language Intelligence Processing",
   "四川省高校重点实验室": "Sichuan Key Laboratory for Universities",
-  "开发团队": "Development team",
   "核心共创成员": "Core contributors",
   "11 位团队成员": "11 team members",
   "由学生研发团队持续构建与迭代，并在指导教师团队引领下打磨教学与科研体验。": "Built and iterated by student developers under the guidance of our faculty advisors.",
