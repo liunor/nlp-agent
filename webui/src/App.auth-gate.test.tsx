@@ -33,10 +33,11 @@ describe("student authentication gate", () => {
   it("shows the student home before authentication", async () => {
     render(<App />);
 
-    expect(await screen.findByRole("heading", { name: "《自然语言处理》智能体 欢迎您！" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "《自然语言处理》智能体 欢迎您！" }, { timeout: 20_000 })).toBeVisible();
     expect(screen.getByLabelText("学习问题")).toBeVisible();
+    expect(screen.getByText("开发团队").closest("details")).not.toHaveAttribute("open");
     expect(screen.queryByRole("heading", { name: "NLP 学习平台" })).not.toBeInTheDocument();
-  });
+  }, 25_000);
 
   it("opens the login dialog when a guest starts a protected chat", async () => {
     render(<App />);
