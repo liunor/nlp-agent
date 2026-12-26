@@ -7,7 +7,7 @@ const POLICE_RECORD_URL =
 
 export function IcpRecordBar() {
   return (
-    <div className="site-icp-bar" role="contentinfo">
+    <div className="site-icp-bar">
       <span>{STUDENT_COPYRIGHT}</span>
       <span aria-hidden="true">·</span>
       <a href={MIIT_RECORD_URL} target="_blank" rel="noreferrer">

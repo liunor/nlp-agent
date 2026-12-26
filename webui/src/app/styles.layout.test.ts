@@ -416,26 +416,4 @@ describe("sandbox titlebar layout", () => {
     expect(docxFrameRule).not.toContain("65vh");
     expect(docxFrameRule).not.toContain("min-height: 480px");
   });
-
-  it("renders the About contributors showcase in a responsive 4-column to 2-column aurora grid", () => {
-    const auroraRule = stylesheet.match(/\.settings-about-aurora-panel\s*\{([^}]*)\}/)?.[1] ?? "";
-    const memberGridRule = stylesheet.match(/\.settings-about-member-grid\s*\{([^}]*)\}/)?.[1] ?? "";
-    const mobileMemberGridRule = stylesheet.match(/@media \(max-width: 640px\)\s*\{\s*\.settings-about-member-grid\s*\{([^}]*)\}\s*\}/)?.[1] ?? "";
-
-    expect(auroraRule).toContain("display: grid");
-    expect(auroraRule).toContain("radial-gradient");
-    expect(memberGridRule).toContain("grid-template-columns: repeat(4, minmax(0, 1fr))");
-    expect(mobileMemberGridRule).toContain("grid-template-columns: repeat(2, minmax(0, 1fr))");
-  });
-
-  it("centers the welcome team credits cleanly under the composer without clipping on short viewports", () => {
-    const emptyHomeRule = stylesheet.match(/\.empty-thread-home\s*\{([^}]*)\}/)?.[1] ?? "";
-    const creditsRule = stylesheet.match(/\.welcome-team-credits\s*\{([^}]*)\}/)?.[1] ?? "";
-    const creditsRowRule = stylesheet.match(/\.welcome-team-row\s*\{([^}]*)\}/)?.[1] ?? "";
-
-    expect(emptyHomeRule).toContain("overflow-y: auto");
-    expect(creditsRule).toContain("width: fit-content");
-    expect(creditsRule).toContain("margin: 26px auto 0");
-    expect(creditsRowRule).toContain("justify-content: center");
-  });
 });

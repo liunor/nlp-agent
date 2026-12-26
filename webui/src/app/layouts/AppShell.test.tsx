@@ -64,13 +64,14 @@ describe("student ICP record bar", () => {
   });
 
   it("keeps the record bar lightweight and reserves the conversation safe area", () => {
+    const footerRule = stylesheet.match(/\.site-home-footer\s*\{([^}]*)\}/)?.[1] ?? "";
     const recordBarRule = stylesheet.match(/\.site-icp-bar\s*\{([^}]*)\}/)?.[1] ?? "";
     const recordLinkRule = stylesheet.match(/\.site-icp-bar a\s*\{([^}]*)\}/)?.[1] ?? "";
     const studentConversationRule = stylesheet.match(/\.student-app-shell > \.thread-shell\s*\{([^}]*)\}/)?.[1] ?? "";
     const guestConversationRule = stylesheet.match(/\.unauthenticated-app-shell > \.unauthenticated-student-shell\s*\{([^}]*)\}/)?.[1] ?? "";
 
-    expect(recordBarRule).toContain("position: fixed");
-    expect(recordBarRule).toContain("z-index: 33");
+    expect(footerRule).toContain("position: fixed");
+    expect(footerRule).toContain("z-index: 33");
     expect(recordBarRule).toContain("pointer-events: none");
     expect(recordLinkRule).toContain("pointer-events: auto");
     expect(recordLinkRule).toContain("flex: 0 0 auto");
