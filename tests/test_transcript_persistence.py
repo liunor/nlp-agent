@@ -73,12 +73,15 @@ async def test_batching_preserves_chain_metadata_and_filters_internal_context(tr
     assert rows["b"].content_json == {"content": "你好🌍"}
     assert rows["c"].tool_json == {"tool_calls": messages[3].tool_calls}
     assert rows["e"].usage_json == usage
-    ledger.finalize.assert_called_once_with(ledger.reserve.return_value, reconcile=True)
-    ledger.reserve.return_value = None
+    initial = ledger.settle_core_change.call_args.args[0]
+    assert initial > 0
+    await session_storage.record_transcript("s", messages, user_id="u", workspace_id="w")
+    ledger.settle_core_change.assert_called_with(0, resource_type="conversation_transcript", resource_key="s")
     batches.clear()
     await session_storage.record_transcript("s", [], user_id="u", workspace_id="w")
     assert not batches and not read_rows(engine)
-    ledger.reconcile.assert_called_once()
+    ledger.settle_core_change.assert_called_with(-initial, resource_type="conversation_transcript", resource_key="s")
+    ledger.reconcile.assert_not_called()
 
 
 async def test_long_transcript_keeps_its_chain_and_rolls_back_on_a_later_batch_error(transcript_db):
@@ -103,7 +106,7 @@ async def test_long_transcript_keeps_its_chain_and_rolls_back_on_a_later_batch_e
         )
     assert batches == [64, 64]
     assert read_rows(engine) == rows
-    ledger.finalize.assert_not_called()
+    ledger.settle_core_change.assert_not_called()
 
 
 async def test_failed_finalization_rolls_back_snapshot_and_all_batches(transcript_db, monkeypatch):
@@ -111,7 +114,7 @@ async def test_failed_finalization_rolls_back_snapshot_and_all_batches(transcrip
     await session_storage.record_transcript("s", [HumanMessage(id="old", content="old")], user_id="u", workspace_id="w")
     monkeypatch.setattr(session_storage, "_TRANSCRIPT_BATCH_SIZE", 2)
     batches.clear()
-    ledger.finalize.side_effect = RuntimeError("quota failed")
+    ledger.settle_core_change.side_effect = RuntimeError("quota failed")
     with pytest.raises(RuntimeError, match="quota failed"):
         await session_storage.record_transcript(
             "s", [HumanMessage(id=str(i), content="new") for i in range(5)], user_id="u", workspace_id="w",
@@ -129,4 +132,4 @@ async def test_wrong_owner_or_lost_claim_cannot_replace_snapshot(transcript_db):
     with bind_turn_write_fence(fence), pytest.raises(LostTurnClaimError):
         await session_storage.record_transcript("s", messages, user_id="u", workspace_id="w", turn_id="turn")
     assert not batches and not read_rows(engine)
-    ledger.reserve.assert_not_called()
+    ledger.begin_core_change.assert_not_called()

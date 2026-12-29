@@ -406,7 +406,6 @@ async def record_transcript(
     from sqlalchemy.dialects.mysql import insert
     from configs.settings import settings
     from server.infrastructure.mysql.models import ConversationTranscriptModel
-    from server.storage.policy import StorageBucket
     from server.storage.quota import SyncStorageQuota
 
     def persist() -> None:
@@ -433,13 +432,6 @@ async def record_transcript(
                 if owner is None:
                     raise PermissionError("transcript does not belong to the principal")
                 rows = _transcript_rows(session_id, messages)
-                message_size = 0
-                for message in messages:
-                    tool_calls = getattr(message, "tool_calls", None)
-                    usage = getattr(message, "usage_metadata", None)
-                    message_size += len(json.dumps({"content": message.content}, ensure_ascii=False, default=str).encode("utf-8"))
-                    message_size += len(json.dumps(tool_calls, ensure_ascii=False, default=str).encode("utf-8")) if tool_calls else 0
-                    message_size += len(json.dumps(usage, ensure_ascii=False, default=str).encode("utf-8")) if usage else 0
                 from gateway.execution_fence import (
                     LostTurnClaimError,
                     current_turn_write_fence,
@@ -471,35 +463,26 @@ async def record_transcript(
                         fence.revoke()
                         raise LostTurnClaimError(fence.turn_id)
                 quota = SyncStorageQuota(connection, owner_user_id=user_id)
-                old_size = int(
-                    connection.execute(
-                        text(
-                            "SELECT COALESCE(SUM("
-                            "OCTET_LENGTH(CAST(COALESCE(content_json,'{}') AS CHAR)) + "
-                            "OCTET_LENGTH(CAST(COALESCE(tool_json,'{}') AS CHAR)) + "
-                            "OCTET_LENGTH(CAST(COALESCE(usage_json,'{}') AS CHAR))"
-                            "),0) FROM nlp_conversation_transcripts WHERE session_id=:session_id"
-                        ),
-                        {"session_id": session_id},
-                    ).scalar()
-                    or 0
+                quota.begin_core_change()
+                # Match the ledger's JSON byte definition, including SQL NULL vs JSON null.
+                size_sql = text(
+                    "SELECT COALESCE(SUM("
+                    "COALESCE(OCTET_LENGTH(CAST(content_json AS CHAR)),0) + "
+                    "COALESCE(OCTET_LENGTH(CAST(tool_json AS CHAR)),0) + "
+                    "COALESCE(OCTET_LENGTH(CAST(usage_json AS CHAR)),0)"
+                    "),0) FROM nlp_conversation_transcripts WHERE session_id=:session_id"
+                    + (" FOR UPDATE" if connection.dialect.name == "mysql" else "")
                 )
-                reservation = quota.reserve(
-                    StorageBucket.CORE,
-                    max(0, message_size - old_size) + (256 if message_size else 0),
-                    resource_type="conversation_transcript",
-                    resource_key=session_id,
-                )
+                params = {"session_id": session_id}
+                old_size = int(connection.execute(size_sql, params).scalar_one())
                 connection.execute(delete(ConversationTranscriptModel).where(ConversationTranscriptModel.session_id == session_id))
                 # Let PyMySQL batch the parameter sets, including its byte-based
                 # statement splitting. Keep deletion, all batches and quota atomic.
                 statement = insert(ConversationTranscriptModel)
                 for start in range(0, len(rows), _TRANSCRIPT_BATCH_SIZE):
                     connection.execute(statement, rows[start:start + _TRANSCRIPT_BATCH_SIZE])
-                if reservation is not None:
-                    quota.finalize(reservation, reconcile=True)
-                else:
-                    quota.reconcile()
+                new_size = int(connection.execute(size_sql, params).scalar_one())
+                quota.settle_core_change(new_size - old_size, resource_type="conversation_transcript", resource_key=session_id)
         finally:
             release_engine(engine)
 

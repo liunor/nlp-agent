@@ -424,6 +424,7 @@ class SyncStorageQuota:
     def __init__(self, connection, *, owner_user_id: str, roles: set[str] | frozenset[str] | None = None) -> None:
         self.connection = connection
         self.owner_user_id = owner_user_id
+        self.initialized_account = False
         if roles is None:
             rows = connection.execute(
                 text(
@@ -450,6 +451,7 @@ class SyncStorageQuota:
         ).mappings().one()
         if row["last_reconciled_at"] is None:
             core, files = self._reconcile()
+            self.initialized_account = True
             self.connection.execute(
                 text(
                     "UPDATE nlp_storage_accounts SET core_used_bytes=:core,files_used_bytes=:files,"
@@ -540,6 +542,26 @@ class SyncStorageQuota:
             {"owner": self.owner_user_id},
         ).one()
         return int(core) + _uploaded_image_bytes(self.owner_user_id), int(files)
+
+    def begin_core_change(self) -> None:
+        """Establish the accounting baseline before replacing rows, even on a first write."""
+        self._lock_global_pool()
+        self._account()
+
+    def settle_core_change(self, delta: int, *, resource_type: str, resource_key: str) -> None:
+        """Apply a measured change in the same transaction as begin_core_change and the write."""
+        if delta > 0:
+            reservation = self.reserve(StorageBucket.CORE, delta, resource_type=resource_type, resource_key=resource_key)
+            self.finalize(reservation, actual_bytes=delta, reconcile=False)
+        elif delta < 0:
+            result = self.connection.execute(
+                text("UPDATE nlp_storage_accounts SET core_used_bytes=core_used_bytes-:amount "
+                     "WHERE owner_user_id=:owner AND core_used_bytes>=:amount"),
+                {"owner": self.owner_user_id, "amount": -delta},
+            )
+            if not result.rowcount:
+                # A stale ledger cannot safely absorb this reduction.
+                self.reconcile()
 
     def reserve(self, bucket: StorageBucket, amount_bytes: int, *, resource_type: str, resource_key: str | None = None) -> QuotaReservation | None:
         amount = max(0, int(amount_bytes))

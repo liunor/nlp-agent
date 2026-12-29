@@ -10,12 +10,16 @@ from __future__ import annotations
 import os
 import asyncio
 import shutil
+from contextlib import nullcontext
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import delete, null, select
 
 from core.identity import AuthenticatedPrincipal
+from gateway.contracts import TurnStatus
+from gateway.mysql_repository import MySQLGatewayRepository
 from server.infrastructure.mysql import DatabaseConfig, create_engine, create_session_factory
 from server.infrastructure.mysql.models import (
     ConversationMessageModel,
@@ -55,6 +59,66 @@ async def mysql_session_factory():
         yield create_session_factory(engine)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_turn_changes_match_full_usage_without_repeated_scans(mysql_session_factory, monkeypatch) -> None:
+    from core.learning import TeachingMaterials
+    from core.session_context import SessionContext
+    from gateway.dispatch import ExecutionAuthorizationContext, TurnTask
+    from gateway.redis_transport import TurnTaskCodec
+
+    async with mysql_session_factory() as session:
+        workspace_id = await session.scalar(select(WorkspaceModel.id).limit(1))
+        if not workspace_id:
+            pytest.skip("migrated database has no workspace fixture")
+        owner = str(uuid4())
+        session.add(UserModel(id=owner, username=f"quota-{owner[:12]}", password_hash="test", display_name="Quota Test"))
+        await session.flush()
+
+        def exercise(connection):
+            # Keep the repository's transactions inside this test's rollback.
+            repo = object.__new__(MySQLGatewayRepository)
+            repo._engine = SimpleNamespace(begin=lambda: nullcontext(connection), connect=lambda: nullcontext(connection))
+            ledger = SyncStorageQuota(connection, owner_user_id=owner)
+            measure = ledger._reconcile
+            scans = []
+
+            def count_scan(self):
+                scans.append(self.owner_user_id)
+                return measure()
+
+            monkeypatch.setattr(SyncStorageQuota, "_reconcile", count_scan)
+
+            def check_balance():
+                account = connection.execute(select(
+                    StorageAccountModel.core_used_bytes, StorageAccountModel.core_reserved_bytes,
+                ).where(StorageAccountModel.owner_user_id == owner)).one()
+                assert account == (measure()[0], 0)
+                assert scans == [owner]  # Only the initial account bootstrap.
+
+            first = str(uuid4())
+            for conversation in (first, first, str(uuid4())):
+                turn = str(uuid4())
+                args = dict(turn_id=turn, session_id=conversation, workspace_id=workspace_id,
+                            user_id=owner, input_text="你好🌍", idempotency_key=turn)
+                assert not repo.create_turn(**args)[1]
+                assert repo.create_turn(**args)[1]
+                check_balance()
+                task = TurnTask(
+                    context=SessionContext(session_id=conversation, user_id=owner), turn_id=turn, content="你好🌍",
+                    learning_context=None, learning_progress=None, exercise_state=None,
+                    teaching_materials=TeachingMaterials(), guided_session_id=None, exercise_session_id=None,
+                    authorization=ExecutionAuthorizationContext(owner, workspace_id, 3),
+                )
+                repo.update_turn(turn, TurnStatus.RUNNING, dispatch_payload=TurnTaskCodec.dumps(task), final_text="部分回复")
+                check_balance()
+                repo.update_turn(turn, TurnStatus.COMPLETED, final_text="好")
+                repo.update_turn(turn, TurnStatus.COMPLETED, final_text="重复提交")
+                assert repo.get_turn(turn).final_text == "好"
+                check_balance()
+
+        await (await session.connection()).run_sync(exercise)
 
 
 @pytest.mark.asyncio
