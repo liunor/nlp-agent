@@ -10,12 +10,17 @@ from __future__ import annotations
 import os
 import asyncio
 import shutil
+from contextlib import nullcontext
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, null, select
+from sqlalchemy import delete, event, null, select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from core.identity import AuthenticatedPrincipal
+from gateway.contracts import TurnStatus
+from gateway.mysql_repository import MySQLGatewayRepository
 from server.infrastructure.mysql import DatabaseConfig, create_engine, create_session_factory
 from server.infrastructure.mysql.models import (
     ConversationMessageModel,
@@ -55,6 +60,122 @@ async def mysql_session_factory():
         yield create_session_factory(engine)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_web_session_title_changes_and_delete_match_storage(mysql_session_factory):
+    from datetime import datetime
+
+    from server.agent.session_service import DatabaseSessionService
+    from server.session.summary import _write_title
+
+    async with mysql_session_factory() as session:
+        owner, workspace = str(uuid4()), str(uuid4())
+        session.add(WorkspaceModel(id=workspace, slug=f"session-{workspace[:12]}", name="Test"))
+        session.add(UserModel(id=owner, username=f"session-{owner[:12]}", password_hash="test", display_name="Test"))
+        await session.flush()
+        # Run the real service transactions in savepoints under the fixture rollback.
+        factory = async_sessionmaker(await session.connection(), expire_on_commit=False, join_transaction_mode="create_savepoint")
+        service = DatabaseSessionService(factory)
+        principal = AuthenticatedPrincipal(user_id=owner, roles={"student"}, workspace_ids={workspace})
+        sid = (await service.create(principal, workspace_id=workspace)).session_id
+
+        async def check_balance():
+            actual = (await session.execute(select(
+                StorageAccountModel.core_used_bytes, StorageAccountModel.core_reserved_bytes,
+            ).where(StorageAccountModel.owner_user_id == owner))).one()
+            expected, _ = await quota_module._async_reconcile(session, owner)
+            assert actual == (expected, 0)
+
+        await check_balance()
+        async with factory.begin() as db:
+            quota = AsyncStorageQuota(db, owner_user_id=owner, roles=None)
+            async with quota.track_title_change(sid):
+                assert await _write_title(db, sid, "自动标题🌍", datetime(2026, 1, 1))
+        await check_balance()
+        for title in ("短", "短", "长" * 260):
+            await service.rename(principal, sid, title)
+            await check_balance()
+        async with factory.begin() as db:
+            quota = AsyncStorageQuota(db, owner_user_id=owner, roles=None)
+            async with quota.track_title_change(sid):
+                assert not await _write_title(db, sid, "被拒绝的自动标题", datetime(2026, 1, 2))
+        await check_balance()
+        await service.rename(principal, sid, "短")
+        async with factory.begin() as db:
+            account = await db.scalar(select(StorageAccountModel).where(StorageAccountModel.owner_user_id == owner))
+            account.core_quota_override_bytes = account.core_used_bytes
+        with pytest.raises(StorageQuotaExceeded):
+            await service.rename(principal, sid, "超出额度的标题")
+        assert await session.scalar(select(ConversationModel.title).where(ConversationModel.id == sid)) == "短"
+        await check_balance()
+        async with factory.begin() as db:
+            db.add(TurnModel(id=str(uuid4()), conversation_id=sid, workspace_id=workspace,
+                             user_id=owner, input_text="你好", result_text="你好🌍", status="completed"))
+            await db.flush()
+            await AsyncStorageQuota(db, owner_user_id=owner, roles=principal.roles).reconcile()
+        await service.delete(principal, sid)
+        await check_balance()
+
+
+@pytest.mark.asyncio
+async def test_turn_changes_match_full_usage_without_repeated_scans(mysql_session_factory, monkeypatch) -> None:
+    from core.learning import TeachingMaterials
+    from core.session_context import SessionContext
+    from gateway.dispatch import ExecutionAuthorizationContext, TurnTask
+    from gateway.redis_transport import TurnTaskCodec
+
+    async with mysql_session_factory() as session:
+        workspace_id = await session.scalar(select(WorkspaceModel.id).limit(1))
+        if not workspace_id:
+            pytest.skip("migrated database has no workspace fixture")
+        owner = str(uuid4())
+        session.add(UserModel(id=owner, username=f"quota-{owner[:12]}", password_hash="test", display_name="Quota Test"))
+        await session.flush()
+
+        def exercise(connection):
+            # Keep the repository's transactions inside this test's rollback.
+            repo = object.__new__(MySQLGatewayRepository)
+            repo._engine = SimpleNamespace(begin=lambda: nullcontext(connection), connect=lambda: nullcontext(connection))
+            ledger = SyncStorageQuota(connection, owner_user_id=owner)
+            measure = ledger._reconcile
+            scans = []
+
+            def count_scan(self):
+                scans.append(self.owner_user_id)
+                return measure()
+
+            monkeypatch.setattr(SyncStorageQuota, "_reconcile", count_scan)
+
+            def check_balance():
+                account = connection.execute(select(
+                    StorageAccountModel.core_used_bytes, StorageAccountModel.core_reserved_bytes,
+                ).where(StorageAccountModel.owner_user_id == owner)).one()
+                assert account == (measure()[0], 0)
+                assert scans == [owner]  # Only the initial account bootstrap.
+
+            first = str(uuid4())
+            for conversation in (first, first, str(uuid4())):
+                turn = str(uuid4())
+                args = dict(turn_id=turn, session_id=conversation, workspace_id=workspace_id,
+                            user_id=owner, input_text="你好🌍", idempotency_key=turn)
+                assert not repo.create_turn(**args)[1]
+                assert repo.create_turn(**args)[1]
+                check_balance()
+                task = TurnTask(
+                    context=SessionContext(session_id=conversation, user_id=owner), turn_id=turn, content="你好🌍",
+                    learning_context=None, learning_progress=None, exercise_state=None,
+                    teaching_materials=TeachingMaterials(), guided_session_id=None, exercise_session_id=None,
+                    authorization=ExecutionAuthorizationContext(owner, workspace_id, 3),
+                )
+                repo.update_turn(turn, TurnStatus.RUNNING, dispatch_payload=TurnTaskCodec.dumps(task), final_text="部分回复")
+                check_balance()
+                repo.update_turn(turn, TurnStatus.COMPLETED, final_text="好")
+                repo.update_turn(turn, TurnStatus.COMPLETED, final_text="重复提交")
+                assert repo.get_turn(turn).final_text == "好"
+                check_balance()
+
+        await (await session.connection()).run_sync(exercise)
 
 
 @pytest.mark.asyncio
@@ -298,6 +419,61 @@ async def test_concurrent_reservations_cannot_oversubscribe_global_pool(mysql_se
                     await session.execute(delete(StorageReservationModel).where(StorageReservationModel.owner_user_id == user_id))
                     await session.execute(delete(StorageAccountModel).where(StorageAccountModel.owner_user_id == user_id))
                     await session.execute(delete(UserModel).where(UserModel.id == user_id))
+
+
+@pytest.mark.asyncio
+async def test_startup_reconcile_sees_writes_committed_while_waiting_for_pool(mysql_session_factory):
+    owner, sid = str(uuid4()), str(uuid4())
+    async with mysql_session_factory.begin() as db:
+        workspace = await db.scalar(select(WorkspaceModel.id).limit(1))
+        if workspace is None:
+            pytest.skip("migrated database has no workspace fixture")
+        db.add(UserModel(id=owner, username=f"reconcile-{owner[:12]}", password_hash="test", display_name="Test"))
+        await db.flush()
+        db.add(ConversationModel(id=sid, owner_user_id=owner, workspace_id=workspace, title=""))
+        await db.flush()
+        await AsyncStorageQuota(db, owner_user_id=owner, roles={"student"}).reconcile()
+
+    attempting_lock = asyncio.Event()
+
+    def observe_pool_lock(_conn, _cursor, sql, _params, _context, _many):
+        if "nlp_storage_pool_lock" in sql and "FOR UPDATE" in sql:
+            attempting_lock.set()
+
+    async def reconcile():
+        async with mysql_session_factory.begin() as db:
+            connection = await db.connection()
+            event.listen(connection.sync_connection, "before_cursor_execute", observe_pool_lock)
+            try:
+                await reconcile_all_storage_accounts(db)
+            finally:
+                event.remove(connection.sync_connection, "before_cursor_execute", observe_pool_lock)
+
+    task = None
+    try:
+        async with mysql_session_factory.begin() as writer:
+            quota = AsyncStorageQuota(writer, owner_user_id=owner, roles={"student"})
+            async with quota.track_title_change(sid):
+                conversation = await writer.get(ConversationModel, sid)
+                conversation.title = "Updated"
+                await writer.flush()
+                task = asyncio.create_task(reconcile())
+                await asyncio.wait_for(attempting_lock.wait(), timeout=5)
+        await asyncio.wait_for(task, timeout=15)
+        async with mysql_session_factory() as db:
+            balance = await db.scalar(select(StorageAccountModel.core_used_bytes).where(
+                StorageAccountModel.owner_user_id == owner,
+            ))
+            assert balance == len(sid.encode("utf-8")) + len(b"Updated")
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        async with mysql_session_factory.begin() as db:
+            await db.execute(delete(StorageReservationModel).where(StorageReservationModel.owner_user_id == owner))
+            await db.execute(delete(StorageAccountModel).where(StorageAccountModel.owner_user_id == owner))
+            await db.execute(delete(ConversationModel).where(ConversationModel.id == sid))
+            await db.execute(delete(UserModel).where(UserModel.id == owner))
 
 
 @pytest.mark.asyncio

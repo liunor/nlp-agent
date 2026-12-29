@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import uuid
 import shutil
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -108,6 +109,11 @@ def _disk_has_floor(incoming_bytes: int) -> bool:
     except OSError:
         return True
     return free - max(0, incoming_bytes) >= settings.NLP_AGENT_STORAGE_MIN_FREE_BYTES
+
+
+def require_disk_floor(incoming_bytes: int) -> None:
+    if not _disk_has_floor(incoming_bytes):
+        raise StorageQuotaExceeded("服务器需要保留的系统空间不足", reason=StorageQuotaReason.DISK)
 
 
 async def _sum_bytes(db: AsyncSession, model, columns: tuple, filters: tuple) -> int:
@@ -287,8 +293,7 @@ class AsyncStorageQuota:
         )
         if int(global_bytes or 0) + amount > settings.NLP_AGENT_STORAGE_GLOBAL_DATA_LIMIT_BYTES:
             raise StorageQuotaExceeded("服务器账户数据池已达到系统上限", reason=StorageQuotaReason.GLOBAL_DATA)
-        if not _disk_has_floor(amount):
-            raise StorageQuotaExceeded("服务器需要保留的系统空间不足", reason=StorageQuotaReason.DISK)
+        require_disk_floor(amount)
         reservation = QuotaReservation(
             id=str(uuid.uuid4()),
             owner_user_id=self.owner_user_id,
@@ -411,6 +416,33 @@ class AsyncStorageQuota:
         row.finalized_at = func.utc_timestamp(6)
         await self.db.flush()
 
+    @asynccontextmanager
+    async def track_title_change(self, session_id: str):
+        """Measure the persisted title so a fenced-out summary costs nothing."""
+        size = select(func.octet_length(ConversationModel.title)).where(
+            ConversationModel.id == session_id,
+            ConversationModel.owner_user_id == self.owner_user_id,
+            ConversationModel.status == "active",
+        ).with_for_update()
+        before = await self.db.scalar(size)
+        if before is None:
+            raise FileNotFoundError(f"session not found: {session_id}")
+        await self._lock_global_pool()
+        account = await self._locked_account()
+        yield
+        delta = int(await self.db.scalar(size)) - int(before)
+        if delta > 0:
+            reservation = await self.reserve(
+                StorageBucket.CORE, delta, resource_type="conversation", resource_key=session_id,
+            )
+            await self.finalize(reservation, actual_bytes=delta, reconcile=False)
+        elif delta < 0:
+            if account.core_used_bytes < -delta:
+                await self.reconcile()
+            else:
+                account.core_used_bytes += delta
+                await self.db.flush()
+
     async def reconcile(self) -> None:
         await self._lock_global_pool()
         account = await self._locked_account()
@@ -424,6 +456,7 @@ class SyncStorageQuota:
     def __init__(self, connection, *, owner_user_id: str, roles: set[str] | frozenset[str] | None = None) -> None:
         self.connection = connection
         self.owner_user_id = owner_user_id
+        self.initialized_account = False
         if roles is None:
             rows = connection.execute(
                 text(
@@ -450,6 +483,7 @@ class SyncStorageQuota:
         ).mappings().one()
         if row["last_reconciled_at"] is None:
             core, files = self._reconcile()
+            self.initialized_account = True
             self.connection.execute(
                 text(
                     "UPDATE nlp_storage_accounts SET core_used_bytes=:core,files_used_bytes=:files,"
@@ -541,6 +575,26 @@ class SyncStorageQuota:
         ).one()
         return int(core) + _uploaded_image_bytes(self.owner_user_id), int(files)
 
+    def begin_core_change(self) -> None:
+        """Establish the accounting baseline before replacing rows, even on a first write."""
+        self._lock_global_pool()
+        self._account()
+
+    def settle_core_change(self, delta: int, *, resource_type: str, resource_key: str) -> None:
+        """Apply a measured change in the same transaction as begin_core_change and the write."""
+        if delta > 0:
+            reservation = self.reserve(StorageBucket.CORE, delta, resource_type=resource_type, resource_key=resource_key)
+            self.finalize(reservation, actual_bytes=delta, reconcile=False)
+        elif delta < 0:
+            result = self.connection.execute(
+                text("UPDATE nlp_storage_accounts SET core_used_bytes=core_used_bytes-:amount "
+                     "WHERE owner_user_id=:owner AND core_used_bytes>=:amount"),
+                {"owner": self.owner_user_id, "amount": -delta},
+            )
+            if not result.rowcount:
+                # A stale ledger cannot safely absorb this reduction.
+                self.reconcile()
+
     def reserve(self, bucket: StorageBucket, amount_bytes: int, *, resource_type: str, resource_key: str | None = None) -> QuotaReservation | None:
         amount = max(0, int(amount_bytes))
         if amount == 0:
@@ -563,8 +617,7 @@ class SyncStorageQuota:
         ).scalar()
         if int(global_bytes or 0) + amount > settings.NLP_AGENT_STORAGE_GLOBAL_DATA_LIMIT_BYTES:
             raise StorageQuotaExceeded("服务器账户数据池已达到系统上限", reason=StorageQuotaReason.GLOBAL_DATA)
-        if not _disk_has_floor(amount):
-            raise StorageQuotaExceeded("服务器需要保留的系统空间不足", reason=StorageQuotaReason.DISK)
+        require_disk_floor(amount)
         reservation = QuotaReservation(str(uuid.uuid4()), self.owner_user_id, bucket, amount, resource_type)
         self.connection.execute(
             text("INSERT INTO nlp_storage_reservations(id,owner_user_id,bucket,amount_bytes,resource_type,resource_key,status) VALUES(:id,:owner,:bucket,:amount,:type,:key,'reserved')"),

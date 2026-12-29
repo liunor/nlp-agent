@@ -14,6 +14,7 @@ cross-tenant write path).
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -26,7 +27,6 @@ from server.session.summary import (
     MAX_INPUT_CHARS,
     MAX_MESSAGE_CHARS,
     SUMMARY_TURN_WINDOW,
-    _backoff_summary,
     _clean_input,
     _clean_result,
     _clean_title,
@@ -330,6 +330,7 @@ def _patch_env(
 
     monkeypatch.setattr("server.session.summary._load_state", fake_load_state)
     monkeypatch.setattr("server.session.summary.get_utility_llm", lambda: llm)
+    monkeypatch.setattr("server.session.summary.AsyncStorageQuota.track_title_change", lambda self, sid: nullcontext())
     return factory
 
 
@@ -472,6 +473,33 @@ async def test_generate_backs_off_longer_with_each_failure(monkeypatch):
 
     assert await generate_and_store_summary("session-1", factory) is False
     assert captured["attempts_so_far"] == 3
+
+
+@pytest.mark.asyncio
+async def test_generate_backs_off_when_title_exceeds_storage_quota(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from server.storage.quota import StorageQuotaExceeded, StorageQuotaReason
+
+    llm = _FakeLLM("标题")
+    factory = _patch_env(
+        monkeypatch, _make_turns(1, datetime(2026, 1, 1)), None, llm, summary_attempts=3,
+    )
+
+    @asynccontextmanager
+    async def reject_settlement(_quota, _session_id):
+        yield
+        raise StorageQuotaExceeded("quota exhausted", reason=StorageQuotaReason.CORE)
+
+    monkeypatch.setattr(
+        "server.session.summary.AsyncStorageQuota.track_title_change", reject_settlement,
+    )
+    assert await generate_and_store_summary("session-1", factory) is False
+    assert len(llm.invocations) == 1
+    claim = next(p for _, p in factory.session.writes if p and "lease_until" in p)
+    backoff = next(p for _, p in factory.session.writes if p and "until" in p)
+    assert backoff["expected_lease"] == claim["lease_until"]
+    assert backoff["until"] > claim["lease_until"]
 
 
 @pytest.mark.asyncio
@@ -696,6 +724,7 @@ def _rename_service(monkeypatch):
         )
 
     monkeypatch.setattr(DatabaseSessionService, "resolve", fake_resolve)
+    monkeypatch.setattr("server.agent.session_service.AsyncStorageQuota.track_title_change", lambda self, sid: nullcontext())
 
     class _Session:
         async def __aenter__(self):
@@ -716,7 +745,7 @@ def _rename_service(monkeypatch):
 
 def test_session_rename_updates_title(monkeypatch):
     service = _rename_service(monkeypatch)
-    principal = SimpleNamespace(user_id="u1", workspace_ids={"ws1"})
+    principal = SimpleNamespace(user_id="u1", workspace_ids={"ws1"}, roles={"student"})
 
     result = asyncio.run(service.rename(principal, "s1", "  注意力机制入门  "))
 

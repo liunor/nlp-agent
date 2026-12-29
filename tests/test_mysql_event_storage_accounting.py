@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
+from datetime import datetime
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -11,7 +14,7 @@ from sqlalchemy import create_engine, event, insert, select, text
 from gateway.contracts import GatewayEventType
 from gateway.execution_fence import LostTurnClaimError, TurnWriteFence, bind_turn_write_fence
 from gateway.mysql_repository import MySQLGatewayRepository
-from server.infrastructure.mysql.models import ConversationModel, TurnModel, UserModel, WorkspaceModel
+from server.infrastructure.mysql.models import ConversationModel, TurnEventModel, TurnModel, UserModel, WorkspaceModel
 from server.storage.quota import StorageQuotaExceeded, SyncStorageQuota
 
 
@@ -55,6 +58,69 @@ def _ledger(connection, owner):
 
 def _count_events(connection, turn_id):
     return connection.scalar(text("SELECT COUNT(*) FROM nlp_turn_events WHERE turn_id=:turn"), {"turn": turn_id})
+
+
+def test_prune_releases_only_deleted_event_bytes_per_owner(event_accounting_scope, monkeypatch):
+    _, connection, repo, storage, owner, sid, running = event_accounting_scope
+    # Keep every batch inside the fixture rollback, including the repository's reads.
+    repo._engine = SimpleNamespace(connect=lambda: nullcontext(connection))
+    repo._runtime_begin = lambda: nullcontext(connection)
+    workspace = connection.scalar(select(WorkspaceModel.id).limit(1))
+    other, other_sid = str(uuid4()), str(uuid4())
+    connection.execute(insert(UserModel).values(
+        id=other, username="prune-" + other[:12], password_hash="test", display_name="Prune"))
+    connection.execute(insert(ConversationModel).values(
+        id=other_sid, owner_user_id=other, workspace_id=workspace, title="probe"))
+    old, cutoff = datetime(2001, 1, 1), datetime(2001, 1, 2)
+
+    def add_event(turn, sequence, kind, created_at=old):
+        connection.execute(insert(TurnEventModel).values(
+            id=str(uuid4()), turn_id=turn, sequence=sequence, event_type=kind, created_at=created_at,
+            payload_json={"delta": "中文🌍" * sequence, "nested": [None, True]}))
+
+    add_event(running, 1, "message.delta")
+    finished = []
+    for user, session, status in [(owner, sid, "completed"), (other, other_sid, "failed")]:
+        turn = str(uuid4())
+        finished.append(turn)
+        connection.execute(insert(TurnModel).values(
+            id=turn, conversation_id=session, workspace_id=workspace, user_id=user, input_text="hi", status=status))
+        add_event(turn, 1, "message.delta")
+        if user == owner:
+            add_event(turn, 2, "message.delta")
+        add_event(turn, 3, "message.delta", cutoff)
+        for i, kind in enumerate(("message.completed", "turn.completed", "turn.failed", "turn.cancelled"), 4):
+            add_event(turn, i, kind)
+    storage.reconcile()
+    other_storage = SyncStorageQuota(connection, owner_user_id=other)
+    other_storage.reconcile()
+    before = {user: _ledger(connection, user) for user in (owner, other)}
+    total = connection.scalar(text("SELECT COUNT(*) FROM nlp_turn_events"))
+
+    def prune():
+        return repo.prune_events(retention_days=1, max_events_per_session=100, now=datetime(2001, 1, 3))
+
+    def fail_settlement(*args, **kwargs):
+        raise RuntimeError("settlement failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SyncStorageQuota, "settle_core_change", fail_settlement)
+        with pytest.raises(RuntimeError, match="settlement failed"), connection.begin_nested():
+            prune()
+    assert [_count_events(connection, turn) for turn in finished] == [7, 6]
+    assert before == {user: _ledger(connection, user) for user in (owner, other)}
+
+    monkeypatch.setattr("gateway.mysql_repository._PRUNE_BATCH_SIZE", 2)
+    with monkeypatch.context() as patch:
+        patch.setattr(SyncStorageQuota, "_reconcile", lambda self: pytest.fail("unexpected full scan"))
+        assert prune() == {"compacted": 3, "remaining": total - 3, "capped": 0}
+        assert prune()["compacted"] == 0
+    assert _count_events(connection, running) == 1
+    for turn in finished:
+        assert connection.scalars(select(TurnEventModel.sequence).where(
+            TurnEventModel.turn_id == turn).order_by(TurnEventModel.sequence)).all() == [3, 4, 5, 6, 7]
+    for user, ledger in ((owner, storage), (other, other_storage)):
+        assert _ledger(connection, user) == (ledger._reconcile()[0], 0)
 
 
 def test_event_ledger_matches_full_measurement_without_history_rescans(event_accounting_scope):

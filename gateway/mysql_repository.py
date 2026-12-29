@@ -45,6 +45,9 @@ from server.infrastructure.mysql.sync_engine import create_engine, release_engin
 from gateway.execution_fence import LostTurnClaimError, TurnWriteFence, current_turn_write_fence
 
 
+_PRUNE_BATCH_SIZE = 200
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -147,7 +150,7 @@ class MySQLGatewayRepository:
         workspace_id: str,
         user_id: str,
         title: str,
-    ) -> None:
+    ) -> bool:
         existing = connection.execute(
             text(
                 "SELECT workspace_id,owner_user_id FROM nlp_conversations "
@@ -182,6 +185,7 @@ class MySQLGatewayRepository:
         ).mappings().one()
         if identity["workspace_id"] != workspace_id or identity["owner_user_id"] != user_id:
             raise PermissionError("conversation identity does not match the current session")
+        return existing is None
 
     @staticmethod
     def _reserve_model_quota(
@@ -309,7 +313,7 @@ class MySQLGatewayRepository:
 
         def create_once() -> tuple[TurnRecord | None, bool]:
             with self._runtime_begin() as c:
-                self._ensure_conversation(
+                created_conversation = self._ensure_conversation(
                     c,
                     session_id=session_id,
                     workspace_id=workspace_id,
@@ -384,7 +388,17 @@ class MySQLGatewayRepository:
                 )
                 if dispatch_payload is not None:
                     c.execute(text("INSERT INTO nlp_outbox_messages(id,topic,payload_json,status) VALUES(UUID(),'turn.dispatch',:payload,'pending')"), {"payload": json.dumps({"turn_id": turn_id, "task": dispatch_payload})})
-                storage.finalize(storage_reservation, reconcile=True)
+                # First-time account reconciliation already saw the conversation, but
+                # the turn and its user message were both inserted after reservation.
+                actual_bytes = int(c.execute(text(
+                    "SELECT OCTET_LENGTH(t.input_text) + COALESCE(OCTET_LENGTH(CAST(t.learning_state_json AS CHAR)),0) "
+                    "+ OCTET_LENGTH(m.content) FROM nlp_turns t "
+                    "JOIN nlp_conversation_messages m ON m.conversation_id=t.conversation_id AND m.sequence=:seq "
+                    "WHERE t.id=:id"
+                ), {"id": turn_id, "seq": message_sequence}).scalar_one())
+                if created_conversation and not storage.initialized_account:
+                    actual_bytes += len(session_id.encode("utf-8")) + len(input_text[:255].encode("utf-8"))
+                storage.finalize(storage_reservation, actual_bytes=actual_bytes, reconcile=False)
             return None, False
 
         existing_record, duplicate = retry_mysql_transaction(create_once)
@@ -424,20 +438,14 @@ class MySQLGatewayRepository:
             ):
                 preserve_terminal = True
             storage = None
-            storage_reservation = None
             if not preserve_terminal:
                 stored_error = (error_message or "")[:1000] or None
                 old_result_size = len((current["result_text"] or "").encode("utf-8")) + len((current["error_message"] or "").encode("utf-8"))
                 new_result_size = len((final_text or "").encode("utf-8")) + len((stored_error or "").encode("utf-8"))
-                result_delta = max(0, new_result_size - old_result_size)
-                if result_delta:
+                result_delta = new_result_size - old_result_size
+                if result_delta or dispatch_payload is not None:
                     storage = SyncStorageQuota(c, owner_user_id=str(current["user_id"]))
-                    storage_reservation = storage.reserve(
-                        StorageBucket.CORE,
-                        result_delta,
-                        resource_type="turn_result",
-                        resource_key=turn_id,
-                    )
+                    storage.begin_core_change()
                 if retrying_dispatch_failure:
                     self._lock_turn_capacity(c)
                     identity = c.execute(text("SELECT workspace_id,quota_reservation_id FROM nlp_turns WHERE id=:id"), {"id": turn_id}).mappings().one()
@@ -452,14 +460,16 @@ class MySQLGatewayRepository:
                     fence.revoke()
                     raise LostTurnClaimError(turn_id)
             if not preserve_terminal and dispatch_payload is not None:
+                state_size = text("SELECT COALESCE(OCTET_LENGTH(CAST(learning_state_json AS CHAR)),0) FROM nlp_turns WHERE id=:id")
+                old_state_size = int(c.execute(state_size, {"id": turn_id}).scalar_one())
                 state = self._json(current["learning_state_json"] or {})
                 state["dispatch_task"] = dispatch_payload
                 c.execute(text("UPDATE nlp_turns SET learning_state_json=:state WHERE id=:id"),
                           {"state": json.dumps(state, ensure_ascii=False), "id": turn_id})
-            if not preserve_terminal and dispatch_payload is not None:
+                result_delta += int(c.execute(state_size, {"id": turn_id}).scalar_one()) - old_state_size
                 c.execute(text("INSERT INTO nlp_outbox_messages(id,topic,payload_json,status) VALUES(UUID(),'turn.dispatch',:payload,'pending')"), {"payload": json.dumps({"turn_id": turn_id, "task": dispatch_payload})})
             if storage is not None:
-                storage.finalize(storage_reservation, reconcile=True)
+                storage.settle_core_change(result_delta, resource_type="turn_result", resource_key=turn_id)
             if terminal and not preserve_terminal:
                 finish_turn(c, turn_id=turn_id, status=status.value, final_text=final_text,
                             state=self._json(current["learning_state_json"] or {}))
@@ -1286,12 +1296,56 @@ class MySQLGatewayRepository:
             ids = connection.execute(text("SELECT id FROM nlp_turns WHERE status IN ('accepted','running')")).scalars().all()
         return [self.update_turn(turn_id, TurnStatus.INTERRUPTED, error_kind="gateway_restart",
                                  error_message="Gateway restarted before the turn completed.") for turn_id in ids]
+
     def prune_events(self, *, retention_days: int, max_events_per_session: int, now: datetime | None = None):
         cutoff = (now or _now()) - timedelta(days=max(1, retention_days))
-        with self._runtime_begin() as c:
-            compacted = c.execute(text("DELETE e FROM nlp_turn_events e JOIN nlp_turns t ON t.id=e.turn_id WHERE e.created_at < :cutoff AND t.status IN ('completed','failed','cancelled','interrupted') AND e.event_type NOT IN ('message.completed','turn.completed','turn.failed','turn.cancelled')"), {"cutoff": cutoff}).rowcount
+        eligible = (
+            " FROM nlp_turn_events e JOIN nlp_turns t ON t.id=e.turn_id "
+            "WHERE e.created_at < :cutoff AND t.status IN ('completed','failed','cancelled','interrupted') "
+            "AND e.event_type NOT IN ('message.completed','turn.completed','turn.failed','turn.cancelled') "
+        )
+        # Start with the event primary-key range, avoiding a sort of all matching
+        # turns and events for every page.
+        candidates = text("SELECT STRAIGHT_JOIN e.id" + eligible + "AND e.id > :cursor ORDER BY e.id LIMIT :batch")
+        measure = text(
+            "SELECT e.id, t.user_id, OCTET_LENGTH(CAST(e.payload_json AS CHAR)) AS size_bytes"
+            + eligible + "AND e.id IN :ids ORDER BY e.id FOR UPDATE"
+        ).bindparams(bindparam("ids", expanding=True))
+        remove = text("DELETE FROM nlp_turn_events WHERE id IN :ids").bindparams(bindparam("ids", expanding=True))
+        cursor = ""
+        compacted = 0
+        while True:
+            # Scan outside the write fence. Another gateway may prune these ids
+            # before we acquire it, so measure only rows still eligible under lock.
+            with self._engine.connect() as c:
+                ids = c.execute(candidates, {
+                    "cutoff": cutoff, "cursor": cursor, "batch": _PRUNE_BATCH_SIZE,
+                }).scalars().all()
+            if not ids:
+                break
+            cursor = ids[-1]
+            with self._runtime_begin() as c:
+                rows = c.execute(measure, {"cutoff": cutoff, "ids": ids}).all()
+                if not rows:
+                    continue
+                released: dict[str, int] = {}
+                for row in rows:
+                    released[row.user_id] = released.get(row.user_id, 0) + int(row.size_bytes)
+                quotas = {}
+                for owner in sorted(released):
+                    quota = SyncStorageQuota(c, owner_user_id=owner)
+                    quota.begin_core_change()
+                    quotas[owner] = quota
+                deleted = c.execute(remove, {"ids": [row.id for row in rows]}).rowcount
+                if deleted != len(rows):
+                    raise RuntimeError("Pruned event count differs from locked event count")
+                for owner, quota in quotas.items():
+                    quota.settle_core_change(-released[owner], resource_type="turn_event", resource_key=owner)
+                compacted += deleted
+        with self._engine.connect() as c:
             remaining = int(c.execute(text("SELECT COUNT(*) FROM nlp_turn_events")).scalar_one())
         return {"compacted": int(compacted or 0), "capped": 0, "remaining": remaining}
+
     def flush(self) -> None: return None
     def health(self):
         with self._engine.connect() as c:
