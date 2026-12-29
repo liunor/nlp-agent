@@ -148,9 +148,11 @@ class DatabaseSessionService:
         )
         async with self._sessions.begin() as session:
             quota = AsyncStorageQuota(session, owner_user_id=principal.user_id, roles=principal.roles)
+            # New Web conversations have an empty title. Channel metadata is not billable.
+            actual_bytes = len(context.session_id.encode("utf-8"))
             reservation = await quota.reserve(
                 StorageBucket.CORE,
-                len(context.session_id.encode("utf-8")) + len(channel.encode("utf-8")) + 512,
+                actual_bytes,
                 resource_type="conversation",
                 resource_key=context.session_id,
             )
@@ -162,7 +164,7 @@ class DatabaseSessionService:
                     channel=channel,
                 )
             )
-            await quota.finalize(reservation, reconcile=False)
+            await quota.finalize(reservation, actual_bytes=actual_bytes, reconcile=False)
         return context
 
     async def resolve(
@@ -305,14 +307,16 @@ class DatabaseSessionService:
         if not title:
             raise ValueError("title must not be empty")
         async with self._sessions.begin() as session:
-            await session.execute(
-                update(ConversationModel)
-                .where(
-                    ConversationModel.id == session_id,
-                    ConversationModel.owner_user_id == principal.user_id,
+            quota = AsyncStorageQuota(session, owner_user_id=principal.user_id, roles=principal.roles)
+            async with quota.track_title_change(session_id):
+                await session.execute(
+                    update(ConversationModel)
+                    .where(
+                        ConversationModel.id == session_id,
+                        ConversationModel.owner_user_id == principal.user_id,
+                    )
+                    .values(title=title[:255], title_is_manual=True)
                 )
-                .values(title=title[:255], title_is_manual=True)
-            )
         return {"session_id": session_id, "title": title[:255]}
 
     async def delete(
@@ -368,6 +372,9 @@ class DatabaseSessionService:
                 )
                 .values(status="deleted", updated_at=func.utc_timestamp(6))
             )
+            # Deletion spans turns, tool calls and binary checkpoints. Count what
+            # remains, including the soft-deleted conversation's id and title.
+            await AsyncStorageQuota(session, owner_user_id=principal.user_id, roles=principal.roles).reconcile()
         return context
 
 

@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import delete, null, select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from core.identity import AuthenticatedPrincipal
 from gateway.contracts import TurnStatus
@@ -59,6 +60,62 @@ async def mysql_session_factory():
         yield create_session_factory(engine)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_web_session_title_changes_and_delete_match_storage(mysql_session_factory):
+    from datetime import datetime
+
+    from server.agent.session_service import DatabaseSessionService
+    from server.session.summary import _write_title
+
+    async with mysql_session_factory() as session:
+        owner, workspace = str(uuid4()), str(uuid4())
+        session.add(WorkspaceModel(id=workspace, slug=f"session-{workspace[:12]}", name="Test"))
+        session.add(UserModel(id=owner, username=f"session-{owner[:12]}", password_hash="test", display_name="Test"))
+        await session.flush()
+        # Run the real service transactions in savepoints under the fixture rollback.
+        factory = async_sessionmaker(await session.connection(), expire_on_commit=False, join_transaction_mode="create_savepoint")
+        service = DatabaseSessionService(factory)
+        principal = AuthenticatedPrincipal(user_id=owner, roles={"student"}, workspace_ids={workspace})
+        sid = (await service.create(principal, workspace_id=workspace)).session_id
+
+        async def check_balance():
+            actual = (await session.execute(select(
+                StorageAccountModel.core_used_bytes, StorageAccountModel.core_reserved_bytes,
+            ).where(StorageAccountModel.owner_user_id == owner))).one()
+            expected, _ = await quota_module._async_reconcile(session, owner)
+            assert actual == (expected, 0)
+
+        await check_balance()
+        async with factory.begin() as db:
+            quota = AsyncStorageQuota(db, owner_user_id=owner, roles=None)
+            async with quota.track_title_change(sid):
+                assert await _write_title(db, sid, "自动标题🌍", datetime(2026, 1, 1))
+        await check_balance()
+        for title in ("短", "短", "长" * 260):
+            await service.rename(principal, sid, title)
+            await check_balance()
+        async with factory.begin() as db:
+            quota = AsyncStorageQuota(db, owner_user_id=owner, roles=None)
+            async with quota.track_title_change(sid):
+                assert not await _write_title(db, sid, "被拒绝的自动标题", datetime(2026, 1, 2))
+        await check_balance()
+        await service.rename(principal, sid, "短")
+        async with factory.begin() as db:
+            account = await db.scalar(select(StorageAccountModel).where(StorageAccountModel.owner_user_id == owner))
+            account.core_quota_override_bytes = account.core_used_bytes
+        with pytest.raises(StorageQuotaExceeded):
+            await service.rename(principal, sid, "超出额度的标题")
+        assert await session.scalar(select(ConversationModel.title).where(ConversationModel.id == sid)) == "短"
+        await check_balance()
+        async with factory.begin() as db:
+            db.add(TurnModel(id=str(uuid4()), conversation_id=sid, workspace_id=workspace,
+                             user_id=owner, input_text="你好", result_text="你好🌍", status="completed"))
+            await db.flush()
+            await AsyncStorageQuota(db, owner_user_id=owner, roles=principal.roles).reconcile()
+        await service.delete(principal, sid)
+        await check_balance()
 
 
 @pytest.mark.asyncio

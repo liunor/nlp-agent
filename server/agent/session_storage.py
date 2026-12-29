@@ -406,7 +406,7 @@ async def record_transcript(
     from sqlalchemy.dialects.mysql import insert
     from configs.settings import settings
     from server.infrastructure.mysql.models import ConversationTranscriptModel
-    from server.storage.quota import SyncStorageQuota
+    from server.storage.quota import SyncStorageQuota, require_disk_floor
 
     def persist() -> None:
         url = settings.NLP_AGENT_DATABASE_URL.strip()
@@ -462,6 +462,12 @@ async def record_transcript(
                     if active_turn is None:
                         fence.revoke()
                         raise LostTurnClaimError(fence.turn_id)
+                if rows:
+                    # Even a shrinking snapshot rewrites every retained message.
+                    require_disk_floor(sum(
+                        len(json.dumps(row[key], ensure_ascii=False, default=str).encode("utf-8"))
+                        for row in rows for key in ("content_json", "tool_json", "usage_json")
+                    ))
                 quota = SyncStorageQuota(connection, owner_user_id=user_id)
                 quota.begin_core_change()
                 # Match the ledger's JSON byte definition, including SQL NULL vs JSON null.

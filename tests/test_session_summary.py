@@ -14,6 +14,7 @@ cross-tenant write path).
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -330,6 +331,7 @@ def _patch_env(
 
     monkeypatch.setattr("server.session.summary._load_state", fake_load_state)
     monkeypatch.setattr("server.session.summary.get_utility_llm", lambda: llm)
+    monkeypatch.setattr("server.session.summary.AsyncStorageQuota.track_title_change", lambda self, sid: nullcontext())
     return factory
 
 
@@ -696,6 +698,7 @@ def _rename_service(monkeypatch):
         )
 
     monkeypatch.setattr(DatabaseSessionService, "resolve", fake_resolve)
+    monkeypatch.setattr("server.agent.session_service.AsyncStorageQuota.track_title_change", lambda self, sid: nullcontext())
 
     class _Session:
         async def __aenter__(self):
@@ -716,7 +719,7 @@ def _rename_service(monkeypatch):
 
 def test_session_rename_updates_title(monkeypatch):
     service = _rename_service(monkeypatch)
-    principal = SimpleNamespace(user_id="u1", workspace_ids={"ws1"})
+    principal = SimpleNamespace(user_id="u1", workspace_ids={"ws1"}, roles={"student"})
 
     result = asyncio.run(service.rename(principal, "s1", "  注意力机制入门  "))
 

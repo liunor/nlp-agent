@@ -52,6 +52,7 @@ from core.model_runtime.usage import UsageAttributionContext, bind_usage_attribu
 from core.prompt_runtime.manager import global_prompt_runtime
 from server.agent.llm_factory import get_utility_llm
 from server.infrastructure.mysql.models import ConversationModel, TurnModel
+from server.storage.quota import AsyncStorageQuota
 from server.session.title_text import (
     clean_title,
     normalize_whitespace,
@@ -438,7 +439,9 @@ async def generate_and_store_summary(
             return False
 
         async with session_factory.begin() as session:
-            wrote = await _write_title(session, session_id, title, basis)
+            quota = AsyncStorageQuota(session, owner_user_id=state.owner_user_id, roles=None)
+            async with quota.track_title_change(session_id):
+                wrote = await _write_title(session, session_id, title, basis)
         if wrote:
             logger.info(
                 "session title regenerated from %s turn(s)",

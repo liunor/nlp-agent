@@ -123,6 +123,25 @@ async def test_failed_finalization_rolls_back_snapshot_and_all_batches(transcrip
     assert set(read_rows(engine)) == {"old"}
 
 
+@pytest.mark.parametrize("content", ["x", "old", "longer🌍"])
+async def test_low_disk_blocks_nonempty_rewrite_before_delete(transcript_db, monkeypatch, content):
+    engine, batches, ledger = transcript_db
+    await session_storage.record_transcript("s", [HumanMessage(id="old", content="old")], user_id="u", workspace_id="w")
+    batches.clear()
+    ledger.reset_mock()
+    check = Mock(return_value=False)
+    monkeypatch.setattr(quota, "_disk_has_floor", check)
+    with pytest.raises(quota.StorageQuotaExceeded) as caught:
+        await session_storage.record_transcript("s", [HumanMessage(id="new", content=content)], user_id="u", workspace_id="w")
+    assert caught.value.reason == quota.StorageQuotaReason.DISK
+    assert check.call_args.args[0] >= len(content.encode("utf-8"))
+    assert not batches and set(read_rows(engine)) == {"old"}
+    ledger.begin_core_change.assert_not_called()
+    await session_storage.record_transcript("s", [], user_id="u", workspace_id="w")
+    assert not read_rows(engine)
+    check.assert_called_once()
+
+
 async def test_wrong_owner_or_lost_claim_cannot_replace_snapshot(transcript_db):
     engine, batches, ledger = transcript_db
     messages = [AIMessage(id="answer", content="no write")]
