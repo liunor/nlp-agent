@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, null, select
+from sqlalchemy import delete, event, null, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from core.identity import AuthenticatedPrincipal
@@ -419,6 +419,61 @@ async def test_concurrent_reservations_cannot_oversubscribe_global_pool(mysql_se
                     await session.execute(delete(StorageReservationModel).where(StorageReservationModel.owner_user_id == user_id))
                     await session.execute(delete(StorageAccountModel).where(StorageAccountModel.owner_user_id == user_id))
                     await session.execute(delete(UserModel).where(UserModel.id == user_id))
+
+
+@pytest.mark.asyncio
+async def test_startup_reconcile_sees_writes_committed_while_waiting_for_pool(mysql_session_factory):
+    owner, sid = str(uuid4()), str(uuid4())
+    async with mysql_session_factory.begin() as db:
+        workspace = await db.scalar(select(WorkspaceModel.id).limit(1))
+        if workspace is None:
+            pytest.skip("migrated database has no workspace fixture")
+        db.add(UserModel(id=owner, username=f"reconcile-{owner[:12]}", password_hash="test", display_name="Test"))
+        await db.flush()
+        db.add(ConversationModel(id=sid, owner_user_id=owner, workspace_id=workspace, title=""))
+        await db.flush()
+        await AsyncStorageQuota(db, owner_user_id=owner, roles={"student"}).reconcile()
+
+    attempting_lock = asyncio.Event()
+
+    def observe_pool_lock(_conn, _cursor, sql, _params, _context, _many):
+        if "nlp_storage_pool_lock" in sql and "FOR UPDATE" in sql:
+            attempting_lock.set()
+
+    async def reconcile():
+        async with mysql_session_factory.begin() as db:
+            connection = await db.connection()
+            event.listen(connection.sync_connection, "before_cursor_execute", observe_pool_lock)
+            try:
+                await reconcile_all_storage_accounts(db)
+            finally:
+                event.remove(connection.sync_connection, "before_cursor_execute", observe_pool_lock)
+
+    task = None
+    try:
+        async with mysql_session_factory.begin() as writer:
+            quota = AsyncStorageQuota(writer, owner_user_id=owner, roles={"student"})
+            async with quota.track_title_change(sid):
+                conversation = await writer.get(ConversationModel, sid)
+                conversation.title = "Updated"
+                await writer.flush()
+                task = asyncio.create_task(reconcile())
+                await asyncio.wait_for(attempting_lock.wait(), timeout=5)
+        await asyncio.wait_for(task, timeout=15)
+        async with mysql_session_factory() as db:
+            balance = await db.scalar(select(StorageAccountModel.core_used_bytes).where(
+                StorageAccountModel.owner_user_id == owner,
+            ))
+            assert balance == len(sid.encode("utf-8")) + len(b"Updated")
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        async with mysql_session_factory.begin() as db:
+            await db.execute(delete(StorageReservationModel).where(StorageReservationModel.owner_user_id == owner))
+            await db.execute(delete(StorageAccountModel).where(StorageAccountModel.owner_user_id == owner))
+            await db.execute(delete(ConversationModel).where(ConversationModel.id == sid))
+            await db.execute(delete(UserModel).where(UserModel.id == owner))
 
 
 @pytest.mark.asyncio

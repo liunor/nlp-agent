@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import delete, exists, func, select
+from sqlalchemy import delete, exists, func, select, text
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -294,6 +294,8 @@ async def reconcile_all_storage_accounts(db: AsyncSession) -> int:
     currently inactive and therefore would never hit a request path.
     """
 
+    # Establish the repeatable-read snapshot only after earlier writers commit.
+    await db.execute(text("SELECT id FROM nlp_storage_pool_lock WHERE id=1 FOR UPDATE"))
     user_ids = list((await db.scalars(select(UserModel.id))).all())
     for user_id in user_ids:
         await AsyncStorageQuota(db, owner_user_id=str(user_id), roles=None).reconcile()

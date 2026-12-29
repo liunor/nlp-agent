@@ -52,7 +52,7 @@ from core.model_runtime.usage import UsageAttributionContext, bind_usage_attribu
 from core.prompt_runtime.manager import global_prompt_runtime
 from server.agent.llm_factory import get_utility_llm
 from server.infrastructure.mysql.models import ConversationModel, TurnModel
-from server.storage.quota import AsyncStorageQuota
+from server.storage.quota import AsyncStorageQuota, StorageQuotaExceeded
 from server.session.title_text import (
     clean_title,
     normalize_whitespace,
@@ -312,6 +312,7 @@ async def _backoff_summary(
     *,
     now: datetime,
     attempts_so_far: int,
+    expected_lease: datetime | None = None,
 ) -> None:
     """Park the lease in the future and bump the attempt counter.
 
@@ -328,9 +329,14 @@ async def _backoff_summary(
             "UPDATE nlp_conversations "
             "SET summary_lease_expires_at=:until, "
             "summary_attempts=summary_attempts+1 "
-            "WHERE id=:id"
+            "WHERE id=:id AND status='active' AND title_is_manual=0 "
+            "AND (:expected_lease IS NULL OR summary_lease_expires_at=:expected_lease)"
         ),
-        {"id": session_id, "until": now + timedelta(seconds=backoff)},
+        {
+            "id": session_id,
+            "until": now + timedelta(seconds=backoff),
+            "expected_lease": expected_lease,
+        },
     )
 
 
@@ -438,10 +444,21 @@ async def generate_and_store_summary(
                 )
             return False
 
-        async with session_factory.begin() as session:
-            quota = AsyncStorageQuota(session, owner_user_id=state.owner_user_id, roles=None)
-            async with quota.track_title_change(session_id):
-                wrote = await _write_title(session, session_id, title, basis)
+        try:
+            async with session_factory.begin() as session:
+                quota = AsyncStorageQuota(session, owner_user_id=state.owner_user_id, roles=None)
+                async with quota.track_title_change(session_id):
+                    wrote = await _write_title(session, session_id, title, basis)
+        except StorageQuotaExceeded:
+            async with session_factory.begin() as session:
+                await _backoff_summary(
+                    session,
+                    session_id,
+                    now=_utcnow(),
+                    attempts_so_far=state.summary_attempts,
+                    expected_lease=now + timedelta(seconds=SUMMARY_LEASE_S),
+                )
+            return False
         if wrote:
             logger.info(
                 "session title regenerated from %s turn(s)",
