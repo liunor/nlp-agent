@@ -45,6 +45,9 @@ from server.infrastructure.mysql.sync_engine import create_engine, release_engin
 from gateway.execution_fence import LostTurnClaimError, TurnWriteFence, current_turn_write_fence
 
 
+_PRUNE_BATCH_SIZE = 200
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -1293,12 +1296,56 @@ class MySQLGatewayRepository:
             ids = connection.execute(text("SELECT id FROM nlp_turns WHERE status IN ('accepted','running')")).scalars().all()
         return [self.update_turn(turn_id, TurnStatus.INTERRUPTED, error_kind="gateway_restart",
                                  error_message="Gateway restarted before the turn completed.") for turn_id in ids]
+
     def prune_events(self, *, retention_days: int, max_events_per_session: int, now: datetime | None = None):
         cutoff = (now or _now()) - timedelta(days=max(1, retention_days))
-        with self._runtime_begin() as c:
-            compacted = c.execute(text("DELETE e FROM nlp_turn_events e JOIN nlp_turns t ON t.id=e.turn_id WHERE e.created_at < :cutoff AND t.status IN ('completed','failed','cancelled','interrupted') AND e.event_type NOT IN ('message.completed','turn.completed','turn.failed','turn.cancelled')"), {"cutoff": cutoff}).rowcount
+        eligible = (
+            " FROM nlp_turn_events e JOIN nlp_turns t ON t.id=e.turn_id "
+            "WHERE e.created_at < :cutoff AND t.status IN ('completed','failed','cancelled','interrupted') "
+            "AND e.event_type NOT IN ('message.completed','turn.completed','turn.failed','turn.cancelled') "
+        )
+        # Start with the event primary-key range, avoiding a sort of all matching
+        # turns and events for every page.
+        candidates = text("SELECT STRAIGHT_JOIN e.id" + eligible + "AND e.id > :cursor ORDER BY e.id LIMIT :batch")
+        measure = text(
+            "SELECT e.id, t.user_id, OCTET_LENGTH(CAST(e.payload_json AS CHAR)) AS size_bytes"
+            + eligible + "AND e.id IN :ids ORDER BY e.id FOR UPDATE"
+        ).bindparams(bindparam("ids", expanding=True))
+        remove = text("DELETE FROM nlp_turn_events WHERE id IN :ids").bindparams(bindparam("ids", expanding=True))
+        cursor = ""
+        compacted = 0
+        while True:
+            # Scan outside the write fence. Another gateway may prune these ids
+            # before we acquire it, so measure only rows still eligible under lock.
+            with self._engine.connect() as c:
+                ids = c.execute(candidates, {
+                    "cutoff": cutoff, "cursor": cursor, "batch": _PRUNE_BATCH_SIZE,
+                }).scalars().all()
+            if not ids:
+                break
+            cursor = ids[-1]
+            with self._runtime_begin() as c:
+                rows = c.execute(measure, {"cutoff": cutoff, "ids": ids}).all()
+                if not rows:
+                    continue
+                released: dict[str, int] = {}
+                for row in rows:
+                    released[row.user_id] = released.get(row.user_id, 0) + int(row.size_bytes)
+                quotas = {}
+                for owner in sorted(released):
+                    quota = SyncStorageQuota(c, owner_user_id=owner)
+                    quota.begin_core_change()
+                    quotas[owner] = quota
+                deleted = c.execute(remove, {"ids": [row.id for row in rows]}).rowcount
+                if deleted != len(rows):
+                    raise RuntimeError("Pruned event count differs from locked event count")
+                for owner, quota in quotas.items():
+                    quota.settle_core_change(-released[owner], resource_type="turn_event", resource_key=owner)
+                compacted += deleted
+        with self._engine.connect() as c:
             remaining = int(c.execute(text("SELECT COUNT(*) FROM nlp_turn_events")).scalar_one())
         return {"compacted": int(compacted or 0), "capped": 0, "remaining": remaining}
+
     def flush(self) -> None: return None
     def health(self):
         with self._engine.connect() as c:
